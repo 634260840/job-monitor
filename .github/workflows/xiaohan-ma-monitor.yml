@@ -198,7 +198,7 @@ jobs:
                   root = target_dir.resolve()
 
                   # 防止 ZIP 路径穿越
-                  if not str(target).startswith(str(root) + "/") and target != root:
+                  if target != root and not str(target).startswith(str(root) + "/"):
                       raise ValueError(f"非法 ZIP 路径: {info.filename}")
 
                   target.parent.mkdir(parents=True, exist_ok=True)
@@ -230,7 +230,6 @@ jobs:
               ]
 
               if not matches:
-                  # 如果已经是标准目录，只统计
                   continue
 
               src_dir = matches[0]
@@ -247,7 +246,7 @@ jobs:
 
           if [ "$DAY_COUNT" -le 0 ]; then
             echo "错误：没有找到任何 .day 文件"
-            find . -maxdepth 5 -type f | head -100
+            find . -maxdepth 5 -type f | sed -n '1,100p'
             exit 1
           fi
 
@@ -257,7 +256,7 @@ jobs:
           done
 
           echo "目录结构预览："
-          find . -maxdepth 4 -type d | head -50
+          find . -maxdepth 4 -type d | sed -n '1,50p'
 
       - name: 检查日线目录
         run: |
@@ -273,15 +272,41 @@ jobs:
           echo "日线文件总数："
           find "$TDX_DIR" -type f -name "*.day" | wc -l
 
+          echo "各市场日线数量："
+          for market in sh sz bj; do
+            if [ -d "$TDX_DIR/$market/lday" ]; then
+              count=$(find "$TDX_DIR/$market/lday" -maxdepth 1 -type f -name "*.day" | wc -l)
+              echo "$market/lday: $count 个 .day 文件"
+            else
+              echo "$market/lday: 目录不存在"
+            fi
+          done
+
           echo "目录结构："
-          find "$TDX_DIR" -maxdepth 4 -type d | head -50
+          find "$TDX_DIR" -maxdepth 3 -type d | sed -n '1,50p'
 
           echo "最新日线文件示例："
-          find "$TDX_DIR" -type f -name "*.day" -printf '%TY-%Tm-%Td %TH:%TM:%TS %p\n' | sort -r | head -10
+          TDX_DIR="$TDX_DIR" python3 <<'PY'
+          import os
+          from pathlib import Path
+          from datetime import datetime
+
+          root = Path(os.environ["TDX_DIR"])
+          files = [p for p in root.rglob("*.day") if p.is_file()]
+
+          if not files:
+              print("没有找到 .day 文件")
+          else:
+              files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+              for p in files[:10]:
+                  mtime = datetime.fromtimestamp(p.stat().st_mtime)
+                  print(f"{mtime:%Y-%m-%d %H:%M:%S}  {p}")
+          PY
 
       - name: 安装 Python 依赖
         run: |
           python -m pip install --upgrade pip
+
           if [ -f requirements_xiaohan.txt ]; then
             pip install -r requirements_xiaohan.txt
           elif [ -f requirements.txt ]; then
