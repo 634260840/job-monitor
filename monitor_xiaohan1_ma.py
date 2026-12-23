@@ -1,14 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-小韩 MA 选股：GitHub Actions / Python 版
-
-说明：
-1. 行情默认使用通达信 .day 不复权日线。
-2. 全市场模式下，TEST_CODES 不会限制股票池。
-3. FORCE_TEST=匹配 时，才只扫描 TEST_CODES。
-4. FINANCE(30)、FINANCE(34)、FINANCE(9) 按最新一期财报处理。
-5. CAPITAL 按当前流通股本处理；如果需要严格历史回测，应另接历史股本数据。
-6. FILTER(条件,10)：信号成立后，其后 10 个周期置 0。
+小韩 MA 选股：全市场提速版
 """
 
 from __future__ import annotations
@@ -20,6 +12,7 @@ import re
 import struct
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -46,13 +39,6 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
-def env_float(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except Exception:
-        return default
-
-
 # =========================
 # 配置
 # =========================
@@ -75,58 +61,46 @@ SCAN_DATE = os.getenv("SCAN_DATE", "").strip()
 LOOKBACK_BARS = env_int("LOOKBACK_BARS", 320)
 MIN_BARS = env_int("MIN_BARS", 90)
 MAX_STOCKS = env_int("MAX_STOCKS", 0)
+ONLINE_WORKERS = env_int("ONLINE_WORKERS", 8)
 
 TEST_CODES = [
     x.strip().zfill(6)
     for x in os.getenv("TEST_CODES", "").split(",")
     if x.strip()
 ]
-
-# 只有“匹配”才限制为 TEST_CODES。
-# 空值、买、全市场等都按全市场扫描。
 FORCE_TEST = os.getenv("FORCE_TEST", "").strip()
 
 USE_LOCAL_DAY = env_bool("USE_LOCAL_DAY", True)
 USE_ONLINE_DAILY = env_bool("USE_ONLINE_DAILY", True)
-
-# 通达信本地 .day 为不复权价格。
 ADJUST = os.getenv("ADJUST", "none").strip().lower()
 
 ENABLE_FINANCIAL = env_bool("ENABLE_FINANCIAL", True)
 REQUIRE_FINANCIAL = env_bool("REQUIRE_FINANCIAL", True)
-
 ENABLE_TURNOVER = env_bool("ENABLE_TURNOVER", True)
 REQUIRE_TURNOVER = env_bool("REQUIRE_TURNOVER", True)
-
 INCLUDE_BJ = env_bool("INCLUDE_BJ", False)
 
 DINGTALK_BATCH = env_int("DINGTALK_BATCH", 20)
 DINGTALK_TIMEOUT = env_int("DINGTALK_TIMEOUT", 15)
 DINGTALK_RETRY = env_int("DINGTALK_RETRY", 3)
 
-# 通达信公式参数
 MIN_PRICE = 2.0
 FLASH_DAYS = 15
 FLASH_LIMIT = 0.92
-
 PULLBACK_DAYS = 8
 PULLBACK_LOW = 0.96
 PULLBACK_HIGH = 1.03
-
 VOL_MA_SHORT = 5
 VOL_MA_LONG = 20
 VOL_LOW = 0.8
 VOL_HIGH = 2.5
 VOL_RISE = 1.05
-
 TURNOVER_MAX = 8.0
-
 KDJ_N = 9
 KDJ_M1 = 3
 KDJ_M2 = 3
 KDJ_K_MIN = 45.0
 KDJ_K_MAX = 88.0
-
 FILTER_N = 10
 
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -134,13 +108,11 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # =========================
-# 基础工具
+# 工具
 # =========================
 def normalize_code(value: Any) -> str:
     match = re.search(r"(\d{6})", str(value))
-    if match:
-        return match.group(1)
-    return str(value).zfill(6)[-6:]
+    return match.group(1) if match else str(value).zfill(6)[-6:]
 
 
 def market_prefix(code: str) -> str:
@@ -158,15 +130,6 @@ def secid(code: str) -> str:
 
 
 def is_st_name(name: str) -> bool:
-    """
-    对应通达信：
-    NAMELIKE('ST')=0
-    AND NAMELIKE('*')=0
-    AND NAMELIKE('退')=0
-
-    通达信 NAMELIKE 是“名称开头匹配”。
-    这里同时兼容名称中包含 ST、*ST、退的情况。
-    """
     text = str(name or "").upper().replace(" ", "")
     return text.startswith(("ST", "*ST", "退")) or "ST" in text or "退" in text
 
@@ -202,21 +165,16 @@ def clean_daily(df: pd.DataFrame) -> pd.DataFrame:
 
     out = df[cols].copy()
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
-
     for col in ["open", "high", "low", "close", "volume"]:
         out[col] = pd.to_numeric(out[col], errors="coerce")
 
-    out = out.dropna(
-        subset=["date", "open", "high", "low", "close", "volume"]
-    )
-    out = out.sort_values("date").drop_duplicates("date", keep="last")
-    return out.reset_index(drop=True)
+    out = out.dropna(subset=["date", "open", "high", "low", "close", "volume"])
+    return out.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
 
 
 def latest_trade_date(now: Optional[datetime] = None) -> pd.Timestamp:
     now = now or datetime.now()
     d = now.date()
-
     if now.weekday() == 5:
         d -= timedelta(days=1)
     elif now.weekday() == 6:
@@ -228,25 +186,21 @@ def latest_trade_date(now: Optional[datetime] = None) -> pd.Timestamp:
     else:
         while d.weekday() >= 5:
             d -= timedelta(days=1)
-
     return pd.Timestamp(d)
 
 
 def target_date() -> pd.Timestamp:
-    if SCAN_DATE:
-        return pd.Timestamp(SCAN_DATE)
-    return latest_trade_date()
+    return pd.Timestamp(SCAN_DATE) if SCAN_DATE else latest_trade_date()
 
 
 # =========================
-# 股票池
+# 股票池和本地日线索引
 # =========================
 def fetch_name_map() -> Dict[str, str]:
     headers = {
         "User-Agent": "Mozilla/5.0",
         "Referer": "https://quote.eastmoney.com/center/gridlist.html",
     }
-
     markets = [(0, 6), (0, 80), (1, 2), (1, 23)]
     if INCLUDE_BJ:
         markets.append((0, 81))
@@ -260,14 +214,11 @@ def fetch_name_map() -> Dict[str, str]:
                 f"?pn={page}&pz=1000&po=1&np=1&fltt=2&invt=2&fid=f12"
                 f"&fs=m:{market}+t:{board}&fields=f12,f14"
             )
-
             try:
                 js = requests.get(url, headers=headers, timeout=15).json()
                 diff = ((js or {}).get("data") or {}).get("diff") or []
-
                 if isinstance(diff, dict):
                     diff = list(diff.values())
-
                 if not diff:
                     break
 
@@ -281,13 +232,12 @@ def fetch_name_map() -> Dict[str, str]:
                     break
             except Exception:
                 break
-
-            time.sleep(0.02)
+            time.sleep(0.01)
 
     return result
 
 
-def local_tdx_codes() -> Dict[str, str]:
+def local_day_index() -> Dict[str, Path]:
     roots = [
         TDX_DIR / "vipdoc" / "sh" / "lday",
         TDX_DIR / "vipdoc" / "sz" / "lday",
@@ -295,30 +245,25 @@ def local_tdx_codes() -> Dict[str, str]:
         TDX_DIR / "sz" / "lday",
     ]
 
-    result: Dict[str, str] = {}
+    index: Dict[str, Path] = {}
 
     for root in roots:
         if not root.exists():
             continue
-
         for path in root.glob("*.day"):
             code = normalize_code(path.name)
-            if is_included_code(code):
-                result[code] = ""
+            if is_included_code(code) and code not in index:
+                index[code] = path
 
-    return result
+    return index
 
 
-def build_universe() -> List[Tuple[str, str]]:
-    # 只有明确进入匹配测试模式，才使用 TEST_CODES。
+def build_universe(day_index: Dict[str, Path]) -> List[Tuple[str, str]]:
     if FORCE_TEST == "匹配" and TEST_CODES:
         codes = TEST_CODES
-        print(
-            f"匹配测试模式：只扫描 {len(codes)} 只指定股票",
-            flush=True,
-        )
+        print(f"匹配测试模式：只扫描 {len(codes)} 只指定股票", flush=True)
     else:
-        codes = list(local_tdx_codes().keys())
+        codes = list(day_index.keys())
 
         if not codes:
             try:
@@ -332,25 +277,21 @@ def build_universe() -> List[Tuple[str, str]]:
             codes = [normalize_code(x) for x in df["code"].tolist()]
 
         print(
-            f"全市场模式：从本地日线/在线股票池取得 {len(codes)} 个代码",
+            f"全市场模式：本地日线索引 {len(day_index)} 只，"
+            f"候选代码 {len(codes)} 个",
             flush=True,
         )
 
     name_map = fetch_name_map()
-
     universe: List[Tuple[str, str]] = []
     seen: set[str] = set()
 
     for code in sorted(set(codes)):
         if code in seen or not is_included_code(code):
             continue
-
         name = name_map.get(code, "")
-
-        # 通达信当前名称过滤。
         if is_st_name(name):
             continue
-
         universe.append((code, name))
         seen.add(code)
 
@@ -359,9 +300,7 @@ def build_universe() -> List[Tuple[str, str]]:
 
     try:
         pd.DataFrame(universe, columns=["code", "name"]).to_csv(
-            UNIVERSE_FILE,
-            index=False,
-            encoding="utf-8-sig",
+            UNIVERSE_FILE, index=False, encoding="utf-8-sig"
         )
     except Exception:
         pass
@@ -370,19 +309,11 @@ def build_universe() -> List[Tuple[str, str]]:
     return universe
 
 
-# =========================
-# 日线数据
-# =========================
 def unpack_tdx_day(raw: bytes):
     try:
-        # date, open, high, low, close, amount, volume, reserved
-        d, o, h, l, c, amount, volume, _ = struct.unpack(
-            "<IIIIIfII", raw
-        )
-
+        d, o, h, l, c, amount, volume, _ = struct.unpack("<IIIIIfII", raw)
         if d < 19900101:
             return None
-
         return (
             pd.Timestamp(str(d)),
             o / 100.0,
@@ -396,24 +327,10 @@ def unpack_tdx_day(raw: bytes):
         return None
 
 
-def read_tdx_day(code: str) -> Optional[pd.DataFrame]:
-    prefix = market_prefix(code)
-
-    candidates = [
-        TDX_DIR / "vipdoc" / prefix / "lday" / f"{prefix}{code}.day",
-        TDX_DIR / prefix / "lday" / f"{prefix}{code}.day",
-        TDX_DIR / "vipdoc" / prefix / "lday" / f"*{code}.day",
-        TDX_DIR / prefix / "lday" / f"*{code}.day",
-    ]
-
-    path = next((p for p in candidates if p.exists()), None)
-    if path is None:
-        return None
-
+def read_tdx_day_path(path: Path) -> Optional[pd.DataFrame]:
     try:
         raw = path.read_bytes()
         count = len(raw) // 32
-
         if count < MIN_BARS:
             return None
 
@@ -422,36 +339,21 @@ def read_tdx_day(code: str) -> Optional[pd.DataFrame]:
             record = unpack_tdx_day(raw[i * 32:(i + 1) * 32])
             if record is None:
                 continue
-
-            date, o, h, l, c, amount, volume = record
+            date, o, h, l, c, _, volume = record
             rows.append((date, o, h, l, c, volume))
 
-        df = pd.DataFrame(
-            rows,
-            columns=["date", "open", "high", "low", "close", "volume"],
-        )
-        return clean_daily(df)
+        return clean_daily(pd.DataFrame(
+            rows, columns=["date", "open", "high", "low", "close", "volume"]
+        ))
     except Exception:
         return None
 
 
-def fetch_online_daily(
-    code: str,
-    end_date: Optional[pd.Timestamp] = None,
-) -> Optional[pd.DataFrame]:
+def fetch_online_daily(code: str, end_date: pd.Timestamp) -> Optional[pd.DataFrame]:
     if not USE_ONLINE_DAILY:
         return None
 
-    # 0=不复权，1=前复权，2=后复权。
-    fqt = {
-        "none": "0",
-        "raw": "0",
-        "qfq": "1",
-        "hfq": "2",
-    }.get(ADJUST, "0")
-
-    end = end_date or latest_trade_date()
-
+    fqt = {"none": "0", "raw": "0", "qfq": "1", "hfq": "2"}.get(ADJUST, "0")
     params = {
         "secid": secid(code),
         "fields1": "f1,f2,f3,f4,f5,f6",
@@ -459,10 +361,9 @@ def fetch_online_daily(
         "klt": "101",
         "fqt": fqt,
         "beg": "19900101",
-        "end": end.strftime("%Y%m%d"),
+        "end": end_date.strftime("%Y%m%d"),
         "lmt": str(LOOKBACK_BARS),
     }
-
     url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     headers = {
         "User-Agent": "Mozilla/5.0",
@@ -471,50 +372,47 @@ def fetch_online_daily(
 
     for attempt in range(2):
         try:
-            response = requests.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=15,
-            )
+            response = requests.get(url, params=params, headers=headers, timeout=12)
             js = response.json()
             klines = ((js or {}).get("data") or {}).get("klines") or []
-
             rows = []
-            for line in klines:
-                parts = str(line).split(",")
-                if len(parts) < 6:
-                    continue
 
+            for line in klines:
+                p = str(line).split(",")
+                if len(p) < 6:
+                    continue
                 rows.append((
-                    pd.Timestamp(parts[0]),
-                    float(parts[1]),  # 开盘
-                    float(parts[3]),  # 最高
-                    float(parts[4]),  # 最低
-                    float(parts[2]),  # 收盘
-                    float(parts[5]),  # 成交量
+                    pd.Timestamp(p[0]),
+                    float(p[1]),
+                    float(p[3]),
+                    float(p[4]),
+                    float(p[2]),
+                    float(p[5]),
                 ))
 
             if len(rows) < MIN_BARS:
                 return None
 
             return clean_daily(pd.DataFrame(
-                rows,
-                columns=["date", "open", "high", "low", "close", "volume"],
+                rows, columns=["date", "open", "high", "low", "close", "volume"]
             ))
         except Exception:
             if attempt == 0:
-                time.sleep(0.5)
+                time.sleep(0.3)
 
     return None
 
 
-def load_daily(code: str, target: pd.Timestamp) -> Optional[pd.DataFrame]:
-    cache_path = DATA_DIR / f"{code}_{ADJUST}.csv"
+def load_daily(
+    code: str,
+    target: pd.Timestamp,
+    day_index: Dict[str, Path],
+) -> Optional[pd.DataFrame]:
     df: Optional[pd.DataFrame] = None
+    path = day_index.get(code)
 
-    if USE_LOCAL_DAY:
-        df = read_tdx_day(code)
+    if USE_LOCAL_DAY and path is not None:
+        df = read_tdx_day_path(path)
 
     if df is None or df["date"].max() < target:
         online = fetch_online_daily(code, target)
@@ -524,29 +422,19 @@ def load_daily(code: str, target: pd.Timestamp) -> Optional[pd.DataFrame]:
     if df is None or df.empty:
         return None
 
-    # 禁止使用目标日之后的数据。
     df = df[df["date"] <= target].copy()
-
     if len(df) < MIN_BARS:
         return None
 
-    df = df.tail(LOOKBACK_BARS).reset_index(drop=True)
-
-    try:
-        df.to_csv(cache_path, index=False, encoding="utf-8-sig")
-    except Exception:
-        pass
-
-    return df
+    return df.tail(LOOKBACK_BARS).reset_index(drop=True)
 
 
 # =========================
-# 财务与流通股本
+# 财务与流通股本：字典索引
 # =========================
 def latest_quarter_dates() -> List[str]:
     now = datetime.now()
     dates: List[str] = []
-
     for year in (now.year, now.year - 1, now.year - 2):
         for month, day in ((3, 31), (6, 30), (9, 30), (12, 31)):
             try:
@@ -554,94 +442,98 @@ def latest_quarter_dates() -> List[str]:
                     dates.append(f"{year}{month:02d}{day:02d}")
             except ValueError:
                 pass
-
     return list(dict.fromkeys(dates))
 
 
-def fetch_financial() -> pd.DataFrame:
+def fetch_financial_map() -> Dict[str, List[Dict[str, Any]]]:
+    if not ENABLE_FINANCIAL:
+        return {}
+
     if FINANCIAL_FILE.exists() and time.time() - FINANCIAL_FILE.stat().st_mtime < 86400 * 7:
         try:
-            return pd.read_csv(
+            df = pd.read_csv(
                 FINANCIAL_FILE,
                 dtype={"code": str, "report_date": str},
             )
         except Exception:
-            pass
+            df = pd.DataFrame()
+    else:
+        rows: List[Dict[str, Any]] = []
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://data.eastmoney.com/bbsj/yjbb.html",
+        }
 
-    all_rows: List[Dict[str, Any]] = []
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Referer": "https://data.eastmoney.com/bbsj/yjbb.html",
-    }
+        for report in latest_quarter_dates():
+            fmt = f"{report[:4]}-{report[4:6]}-{report[6:]}"
+            for page in range(1, 30):
+                url = (
+                    "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                    "?sortColumns=UPDATE_DATE,SECURITY_CODE&sortTypes=-1,-1"
+                    "&reportName=RPT_LICO_FN_CPD&columns=ALL"
+                    f"&filter=(REPORTDATE%3D%27{fmt}%27)"
+                    f"&pageNumber={page}&pageSize=500&source=WEB&client=WEB"
+                )
+                try:
+                    js = requests.get(url, headers=headers, timeout=15).json()
+                    result = js.get("result") or {}
+                    data = result.get("data") or []
+                    if not data:
+                        break
 
-    for report in latest_quarter_dates():
-        fmt = f"{report[:4]}-{report[4:6]}-{report[6:]}"
+                    for row in data:
+                        code = normalize_code(row.get("SECURITY_CODE"))
+                        if not code:
+                            continue
+                        rows.append({
+                            "code": code,
+                            "report_date": report,
+                            "announce_date": str(
+                                row.get("UPDATE_DATE") or row.get("NOTICE_DATE") or ""
+                            )[:10],
+                            "net_profit": safe_float(row.get("PARENT_NETPROFIT")),
+                            "bps": safe_float(row.get("BPS")),
+                            "debt_ratio": safe_float(row.get("DEBT_ASSET_RATIO")),
+                        })
 
-        for page in range(1, 30):
-            url = (
-                "https://datacenter-web.eastmoney.com/api/data/v1/get"
-                "?sortColumns=UPDATE_DATE,SECURITY_CODE&sortTypes=-1,-1"
-                "&reportName=RPT_LICO_FN_CPD&columns=ALL"
-                f"&filter=(REPORTDATE%3D%27{fmt}%27)"
-                f"&pageNumber={page}&pageSize=500&source=WEB&client=WEB"
-            )
-
-            try:
-                js = requests.get(url, headers=headers, timeout=15).json()
-                result = js.get("result") or {}
-                data = result.get("data") or []
-
-                if not data:
+                    if page >= int(result.get("pages") or page):
+                        break
+                except Exception:
                     break
+                time.sleep(0.01)
 
-                for row in data:
-                    code = normalize_code(row.get("SECURITY_CODE"))
-                    if not code:
-                        continue
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            df["code"] = df["code"].map(normalize_code)
+            df["announce_dt"] = pd.to_datetime(df["announce_date"], errors="coerce")
+            df = df.sort_values(["code", "announce_dt", "report_date"])
+            df = df.drop_duplicates(["code", "report_date"], keep="last")
+            df.to_csv(FINANCIAL_FILE, index=False, encoding="utf-8-sig")
 
-                    all_rows.append({
-                        "code": code,
-                        "report_date": report,
-                        "announce_date": str(
-                            row.get("UPDATE_DATE")
-                            or row.get("NOTICE_DATE")
-                            or ""
-                        )[:10],
-                        "net_profit": safe_float(row.get("PARENT_NETPROFIT")),
-                        "bps": safe_float(row.get("BPS")),
-                        "debt_ratio": safe_float(row.get("DEBT_ASSET_RATIO")),
-                    })
-
-                if page >= int(result.get("pages") or page):
-                    break
-            except Exception:
-                break
-
-            time.sleep(0.03)
-
-    df = pd.DataFrame(all_rows)
-
-    if df.empty:
-        return pd.DataFrame(columns=[
-            "code", "report_date", "announce_date",
-            "net_profit", "bps", "debt_ratio",
-        ])
+    if df is None or df.empty:
+        return {}
 
     df["code"] = df["code"].map(normalize_code)
-    df["announce_dt"] = pd.to_datetime(
-        df["announce_date"], errors="coerce"
-    )
-    df = df.sort_values(["code", "announce_dt", "report_date"])
-    df = df.drop_duplicates(["code", "report_date"], keep="last")
+    df["announce_dt"] = pd.to_datetime(df.get("announce_date"), errors="coerce")
 
-    df.to_csv(FINANCIAL_FILE, index=False, encoding="utf-8-sig")
-    return df
+    result: Dict[str, List[Dict[str, Any]]] = {}
+    for _, row in df.sort_values(["code", "announce_dt"]).iterrows():
+        result.setdefault(row["code"], []).append({
+            "report_date": str(row.get("report_date") or ""),
+            "announce_date": str(row.get("announce_date") or ""),
+            "announce_dt": row.get("announce_dt"),
+            "net_profit": safe_float(row.get("net_profit")),
+            "bps": safe_float(row.get("bps")),
+            "debt_ratio": safe_float(row.get("debt_ratio")),
+        })
+
+    return result
 
 
-def financial_at(
+def financial_for_date(
     code: str,
     signal_date: pd.Timestamp,
-    fin_df: pd.DataFrame,
+    fin_map: Dict[str, List[Dict[str, Any]]],
 ) -> Optional[Dict[str, Any]]:
     if not ENABLE_FINANCIAL:
         return {
@@ -652,169 +544,132 @@ def financial_at(
             "disabled": True,
         }
 
-    if fin_df is None or fin_df.empty:
+    records = fin_map.get(code)
+    if not records:
         return None
 
-    sub = fin_df[fin_df["code"] == code].copy()
-    if sub.empty:
+    visible = [
+        item for item in records
+        if pd.isna(item["announce_dt"]) or item["announce_dt"] <= signal_date
+    ]
+
+    if not visible:
         return None
 
-    # 优先只使用信号日已经公告的财报。
-    if sub["announce_dt"].notna().any():
-        known = sub[sub["announce_dt"].notna()]
-        visible = known[known["announce_dt"] <= signal_date]
-
-        if not visible.empty:
-            sub = visible
-        else:
-            return None
-
-    sub = sub.sort_values(["report_date", "announce_dt"])
-    row = sub.iloc[-1]
-
-    return {
-        "net_profit": safe_float(row.get("net_profit")),
-        "bps": safe_float(row.get("bps")),
-        "debt_ratio": safe_float(row.get("debt_ratio")),
-        "report_date": str(row.get("report_date")),
-        "announce_date": str(row.get("announce_date")),
-        "available": True,
-    }
+    return visible[-1]
 
 
-def fetch_float_share() -> pd.DataFrame:
+def fetch_float_map() -> Dict[str, Dict[str, Any]]:
+    if not ENABLE_TURNOVER:
+        return {}
+
     if FLOAT_FILE.exists() and time.time() - FLOAT_FILE.stat().st_mtime < 86400:
         try:
-            return pd.read_csv(
+            df = pd.read_csv(
                 FLOAT_FILE,
                 dtype={"code": str, "snapshot_date": str},
             )
         except Exception:
-            pass
-
-    rows: List[Dict[str, Any]] = []
-    snapshot_date = latest_trade_date().strftime("%Y-%m-%d")
-
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Referer": "https://quote.eastmoney.com/",
-    }
-
-    for page in range(1, 30):
-        url = (
-            "https://push2.eastmoney.com/api/qt/clist/get"
-            f"?pn={page}&pz=500&po=1&np=1&fltt=2&invt=2&fid=f3"
-            "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
-            "&fields=f12,f8,f21,f117"
-        )
-
-        try:
-            js = requests.get(url, headers=headers, timeout=15).json()
-            diff = ((js or {}).get("data") or {}).get("diff") or []
-
-            if isinstance(diff, dict):
-                diff = list(diff.values())
-
-            if not diff:
-                break
-
-            for item in diff:
-                rows.append({
-                    "code": normalize_code(item.get("f12")),
-                    "snapshot_date": snapshot_date,
-                    "turnover": safe_float(item.get("f8")),
-                    "float_mv": safe_float(item.get("f21")),
-                    "total_mv": safe_float(item.get("f117")),
-                })
-
-            if len(diff) < 500:
-                break
-        except Exception:
-            break
-
-        time.sleep(0.03)
-
-    df = pd.DataFrame(rows)
-    if not df.empty:
-        df.to_csv(FLOAT_FILE, index=False, encoding="utf-8-sig")
-
-    return df
-
-
-def float_at(
-    code: str,
-    signal_date: pd.Timestamp,
-    float_df: pd.DataFrame,
-) -> Optional[Dict[str, Any]]:
-    if not ENABLE_TURNOVER:
-        return {
-            "turnover": 0.0,
-            "float_mv": None,
-            "available": True,
-            "disabled": True,
+            df = pd.DataFrame()
+    else:
+        rows: List[Dict[str, Any]] = []
+        snapshot_date = latest_trade_date().strftime("%Y-%m-%d")
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://quote.eastmoney.com/",
         }
 
-    if float_df is None or float_df.empty:
-        return None
+        for page in range(1, 30):
+            url = (
+                "https://push2.eastmoney.com/api/qt/clist/get"
+                f"?pn={page}&pz=500&po=1&np=1&fltt=2&invt=2&fid=f3"
+                "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+                "&fields=f12,f8,f21,f117"
+            )
+            try:
+                js = requests.get(url, headers=headers, timeout=15).json()
+                diff = ((js or {}).get("data") or {}).get("diff") or []
+                if isinstance(diff, dict):
+                    diff = list(diff.values())
+                if not diff:
+                    break
 
-    row = float_df[float_df["code"] == code].copy()
-    if row.empty:
-        return None
+                for item in diff:
+                    rows.append({
+                        "code": normalize_code(item.get("f12")),
+                        "snapshot_date": snapshot_date,
+                        "turnover": safe_float(item.get("f8")),
+                        "float_mv": safe_float(item.get("f21")),
+                        "total_mv": safe_float(item.get("f117")),
+                    })
 
-    signal_text = signal_date.strftime("%Y-%m-%d")
+                if len(diff) < 500:
+                    break
+            except Exception:
+                break
+            time.sleep(0.01)
 
-    if "snapshot_date" in row.columns:
-        same_day = row[row["snapshot_date"].astype(str) == signal_text]
-        if same_day.empty:
-            return None
-        r = same_day.iloc[-1]
-    else:
-        r = row.iloc[-1]
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            df.to_csv(FLOAT_FILE, index=False, encoding="utf-8-sig")
 
+    if df is None or df.empty:
+        return {}
+
+    df["code"] = df["code"].map(normalize_code)
     return {
-        "turnover": safe_float(r.get("turnover")),
-        "float_mv": safe_float(r.get("float_mv")),
-        "total_mv": safe_float(r.get("total_mv")),
-        "snapshot_date": str(r.get("snapshot_date") or signal_text),
-        "available": True,
+        code: {
+            "turnover": safe_float(row.get("turnover")),
+            "float_mv": safe_float(row.get("float_mv")),
+            "total_mv": safe_float(row.get("total_mv")),
+            "snapshot_date": str(row.get("snapshot_date") or ""),
+        }
+        for code, row in df.drop_duplicates("code", keep="last").iterrows()
     }
 
 
-def read_gbbq_float_share(code: str) -> List[Tuple[pd.Timestamp, float]]:
-    """
-    尝试从通达信 gbbq 读取历史流通股本。
-    不同版本字段可能不同，因此只作为增强数据源。
-    """
+def float_for_date(
+    code: str,
+    signal_date: pd.Timestamp,
+    float_map: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if not ENABLE_TURNOVER:
+        return {"turnover": 0.0, "available": True, "disabled": True}
+
+    item = float_map.get(code)
+    if not item:
+        return None
+
+    if item.get("snapshot_date") != signal_date.strftime("%Y-%m-%d"):
+        return None
+
+    return item
+
+
+def read_gbbq_history(code: str) -> List[Tuple[pd.Timestamp, float]]:
     paths = [
         TDX_DIR / "T0002" / "hq_cache" / "gbbq",
         TDX_DIR / "hq_cache" / "gbbq",
         TDX_DIR / "vipdoc" / "gbbq",
     ]
-
     path = next((p for p in paths if p.exists()), None)
     if path is None:
         return []
 
     result: List[Tuple[pd.Timestamp, float]] = []
-
     try:
         text = path.read_text(encoding="gbk", errors="ignore")
-
         for line in text.splitlines():
             parts = line.split(",")
             if len(parts) < 10 or normalize_code(parts[0]) != code:
                 continue
-
             try:
                 date = pd.Timestamp(str(parts[1]))
                 candidates = []
-
-                # 保守读取可能是流通股本的大整数。
                 for value in parts[6:12]:
                     num = safe_float(value)
                     if num is not None and num > 1_000_000:
                         candidates.append(num)
-
                 if candidates:
                     result.append((date, max(candidates)))
             except Exception:
@@ -826,13 +681,9 @@ def read_gbbq_float_share(code: str) -> List[Tuple[pd.Timestamp, float]]:
 
 
 # =========================
-# 指标计算
+# 指标
 # =========================
 def tdx_sma(series: pd.Series, n: int, m: int) -> pd.Series:
-    """
-    通达信 SMA(X,N,M)：
-    Y = (M*X + (N-M)*Y') / N
-    """
     x = pd.to_numeric(series, errors="coerce")
     out = pd.Series(np.nan, index=x.index, dtype=float)
     y: Optional[float] = None
@@ -840,12 +691,10 @@ def tdx_sma(series: pd.Series, n: int, m: int) -> pd.Series:
     for i, value in enumerate(x):
         if pd.isna(value):
             continue
-
         if y is None:
             y = float(value)
         else:
             y = (m * float(value) + (n - m) * y) / n
-
         out.iloc[i] = y
 
     return out
@@ -866,10 +715,8 @@ def calc_indicators(df: pd.DataFrame) -> Dict[str, pd.Series]:
 
     low_n = l.rolling(KDJ_N, min_periods=KDJ_N).min()
     high_n = h.rolling(KDJ_N, min_periods=KDJ_N).max()
-
     rsv = pd.Series(np.nan, index=df.index, dtype=float)
     valid = high_n.notna() & low_n.notna() & ((high_n - low_n) > 0)
-
     rsv.loc[valid] = (
         (c.loc[valid] - low_n.loc[valid])
         / (high_n.loc[valid] - low_n.loc[valid])
@@ -886,30 +733,13 @@ def calc_indicators(df: pd.DataFrame) -> Dict[str, pd.Series]:
     v20 = v.rolling(VOL_MA_LONG, min_periods=VOL_MA_LONG).mean()
 
     return {
-        "c": c,
-        "o": o,
-        "h": h,
-        "l": l,
-        "v": v,
-        "ma5": ma5,
-        "ma10": ma10,
-        "ma20": ma20,
-        "ma30": ma30,
-        "ma60": ma60,
-        "k": k,
-        "d": d,
-        "j": j,
-        "v5": v5,
-        "v20": v20,
+        "c": c, "o": o, "h": h, "l": l, "v": v,
+        "ma5": ma5, "ma10": ma10, "ma20": ma20, "ma30": ma30, "ma60": ma60,
+        "k": k, "d": d, "j": j, "v5": v5, "v20": v20,
     }
 
 
 def f_filter(condition: pd.Series, n: int = FILTER_N) -> pd.Series:
-    """
-    通达信 FILTER(X,N)：
-    某根 X 成立后，其后 N 根置 0；
-    屏蔽期间即使再次成立，也不延长窗口。
-    """
     out = pd.Series(False, index=condition.index, dtype=bool)
     block_until = -10**18
 
@@ -921,75 +751,20 @@ def f_filter(condition: pd.Series, n: int = FILTER_N) -> pd.Series:
     return out
 
 
-def evaluate(
-    df: pd.DataFrame,
-    code: str,
-    name: str,
-    signal_date: pd.Timestamp,
-    financial: Optional[Dict[str, Any]],
-    float_info: Optional[Dict[str, Any]],
-) -> Tuple[bool, Dict[str, Any], Optional[pd.Series]]:
-    ind = calc_indicators(df)
-
+def technical_check(
+    ind: Dict[str, pd.Series],
+    idx: int,
+) -> Tuple[bool, Dict[str, bool], Dict[str, Any]]:
     c, o, h, l, v = (ind[k] for k in ("c", "o", "h", "l", "v"))
     ma5, ma10, ma20, ma30, ma60 = (
         ind[k] for k in ("ma5", "ma10", "ma20", "ma30", "ma60")
     )
     k, d, j, v5, v20 = (ind[k] for k in ("k", "d", "j", "v5", "v20"))
 
-    target_mask = df["date"] == signal_date
-    if not target_mask.any():
-        return False, {"reason": "无指定交易日数据"}, None
-
-    idx = int(df.index[target_mask][0])
-
-    # 非 ST。
-    non_st = pd.Series(not is_st_name(name), index=df.index)
-
-    # 无闪崩：近 15 日没有 C/REF(C,1)<0.92。
     change = c / c.shift(1)
-    min_change = change.rolling(
-        FLASH_DAYS, min_periods=FLASH_DAYS
-    ).min()
+    min_change = change.rolling(FLASH_DAYS, min_periods=FLASH_DAYS).min()
+    no_flash = (c > MIN_PRICE) & (v > 0) & (min_change >= FLASH_LIMIT)
 
-    no_flash = (
-        (c > MIN_PRICE)
-        & (v > 0)
-        & (min_change >= FLASH_LIMIT)
-    )
-
-    # 财务。
-    if ENABLE_FINANCIAL:
-        if financial is None:
-            financial_ok = not REQUIRE_FINANCIAL
-            fin_reason = (
-                "财务数据缺失"
-                if REQUIRE_FINANCIAL
-                else "财务缺失放行"
-            )
-        else:
-            net_profit = financial.get("net_profit")
-            bps = financial.get("bps")
-            debt_ratio = financial.get("debt_ratio")
-
-            profit_ok = net_profit is not None and net_profit > 0
-            bps_ok = bps is not None and bps > 0
-            debt_ok = debt_ratio is None or debt_ratio < 80
-
-            financial_ok = profit_ok and bps_ok and debt_ok
-            fin_reason = (
-                ""
-                if financial_ok
-                else (
-                    f"净利润={net_profit}, 每股净资产={bps}, "
-                    f"资产负债率={debt_ratio}"
-                )
-            )
-    else:
-        financial_ok = True
-        fin_reason = "财务过滤关闭"
-
-    # 趋势。
     trend = (
         (ma20 > ma30)
         & (ma30 > ma60)
@@ -997,19 +772,16 @@ def evaluate(
         & (ma30 > ma30.shift(1))
     )
 
-    # 多头。
     bull = (
         (ma5 >= ma10 * 0.995)
         & (ma10 >= ma20 * 0.995)
         & (ma20 > ma30)
     )
 
-    # 紧凑。
     ma_max = pd.concat([ma5, ma10, ma20], axis=1).max(axis=1)
     ma_min = pd.concat([ma5, ma10, ma20], axis=1).min(axis=1)
     compact = ma_max / ma_min < 1.05
 
-    # 发散。
     divergence = (
         (c > ma5)
         & (ma5 > ma5.shift(1))
@@ -1017,16 +789,8 @@ def evaluate(
         & (compact | (ma5 > ma10))
     )
 
-    # 回踩。
-    pullback20 = (
-        (l <= ma20 * PULLBACK_HIGH)
-        & (l >= ma20 * PULLBACK_LOW)
-    )
-    pullback30 = (
-        (l <= ma30 * PULLBACK_HIGH)
-        & (l >= ma30 * PULLBACK_LOW)
-    )
-
+    pullback20 = (l <= ma20 * PULLBACK_HIGH) & (l >= ma20 * PULLBACK_LOW)
+    pullback30 = (l <= ma30 * PULLBACK_HIGH) & (l >= ma30 * PULLBACK_LOW)
     pullback = (
         (pullback20 | pullback30)
         .rolling(PULLBACK_DAYS, min_periods=1)
@@ -1035,7 +799,6 @@ def evaluate(
         .astype(bool)
     )
 
-    # 企稳。
     stabilize = (
         (c > o)
         & (c / c.shift(1) > 1.015)
@@ -1044,80 +807,15 @@ def evaluate(
         & (c > ma20)
     )
 
-    # 乖离。
     bias = (c - ma20) / ma20
     bias_ok = (bias > 0) & (bias < 0.10)
 
-    # 量能。
     volume_ok = (
         (v > v5 * VOL_LOW)
         & (v < v20 * VOL_HIGH)
         & (v / v.shift(1) > VOL_RISE)
     )
 
-    # 换手率。
-    # 通达信 VOL 与 CAPITAL 均为“手”，所以 V/CAPITAL*100 即为百分比。
-    turnover_series = pd.Series(np.nan, index=df.index, dtype=float)
-    turnover_source = ""
-
-    if ENABLE_TURNOVER:
-        gbbq_shares = None
-
-        # 优先使用 gbbq 中的历史流通股本。
-        history = read_gbbq_float_share(code)
-        valid_history = [
-            (d, s) for d, s in history if d <= signal_date
-        ]
-        if valid_history:
-            gbbq_shares = valid_history[-1][1]
-
-        if gbbq_shares and gbbq_shares > 0:
-            # gbbq 若解析出的是“股”，而日线 V 是“手”，需要除以 100。
-            # 若解析出的是“手”，则直接计算。
-            target_v = safe_float(v.iloc[idx]) or 0.0
-            volume_is_lots = target_v * 100 <= gbbq_shares
-
-            if volume_is_lots:
-                # V 是手，gbbq 是股：V*100 / 流通股数。
-                turnover_series = v * 100 / gbbq_shares * 100
-            else:
-                # V 与 gbbq 都按股处理。
-                turnover_series = v / gbbq_shares * 100
-
-            turnover_source = "通达信gbbq流通股本"
-        else:
-            float_mv = float_info.get("float_mv") if float_info else None
-
-            if float_mv and float_mv > 0:
-                # 流通市值 / 收盘价 = 流通股数；
-                # 在线日线成交量通常为股，直接计算换手率。
-                float_shares = float_mv / c
-                turnover_series = v / float_shares * 100
-                turnover_source = "流通市值反推"
-            else:
-                live_turnover = (
-                    float_info.get("turnover") if float_info else None
-                )
-
-                if live_turnover is not None:
-                    if signal_date == df["date"].max():
-                        turnover_series.iloc[-1] = live_turnover
-                        turnover_source = "当日换手率"
-                    else:
-                        turnover_source = "历史换手率不可用"
-                else:
-                    turnover_source = "流通股本缺失"
-
-        turnover_ok = turnover_series < TURNOVER_MAX
-        target_turnover = turnover_series.iloc[idx]
-
-        if REQUIRE_TURNOVER and pd.isna(target_turnover):
-            turnover_ok = pd.Series(False, index=df.index)
-    else:
-        turnover_ok = pd.Series(True, index=df.index)
-        turnover_source = "换手率过滤关闭"
-
-    # KDJ。
     kdj_ok = (
         (k > d)
         & (j > j.shift(1))
@@ -1125,27 +823,8 @@ def evaluate(
         & (k < KDJ_K_MAX)
     )
 
-    raw_condition = (
-        non_st
-        & no_flash
-        & financial_ok
-        & trend
-        & bull
-        & divergence
-        & pullback
-        & stabilize
-        & bias_ok
-        & volume_ok
-        & turnover_ok
-        & kdj_ok
-    )
-
-    filtered = f_filter(raw_condition, FILTER_N)
-
     checks = {
-        "非ST": bool(non_st.iloc[idx]),
         "无闪崩": bool(no_flash.iloc[idx]),
-        "财务": bool(financial_ok),
         "趋势": bool(trend.iloc[idx]),
         "多头": bool(bull.iloc[idx]),
         "发散": bool(divergence.iloc[idx]),
@@ -1153,14 +832,10 @@ def evaluate(
         "企稳": bool(stabilize.iloc[idx]),
         "乖离": bool(bias_ok.iloc[idx]),
         "量能": bool(volume_ok.iloc[idx]),
-        "换手": bool(turnover_ok.iloc[idx]),
         "KDJ": bool(kdj_ok.iloc[idx]),
     }
 
-    detail = {
-        "code": code,
-        "name": name,
-        "signal_date": signal_date.strftime("%Y-%m-%d"),
+    values = {
         "close": safe_float(c.iloc[idx]),
         "open": safe_float(o.iloc[idx]),
         "high": safe_float(h.iloc[idx]),
@@ -1175,7 +850,186 @@ def evaluate(
         "d": safe_float(d.iloc[idx]),
         "j": safe_float(j.iloc[idx]),
         "bias_pct": safe_float(bias.iloc[idx] * 100),
-        "turnover_pct": safe_float(turnover_series.iloc[idx]),
+    }
+
+    return all(checks.values()), checks, values
+
+
+def evaluate(
+    df: pd.DataFrame,
+    code: str,
+    name: str,
+    signal_date: pd.Timestamp,
+    financial: Optional[Dict[str, Any]],
+    float_info: Optional[Dict[str, Any]],
+) -> Tuple[bool, Dict[str, Any]]:
+    ind = calc_indicators(df)
+    target_mask = df["date"] == signal_date
+
+    if not target_mask.any():
+        return False, {"code": code, "name": name, "reason": "无指定交易日数据"}
+
+    idx = int(df.index[target_mask][0])
+    technical_ok, tech_checks, values = technical_check(ind, idx)
+
+    name_ok = not is_st_name(name)
+
+    fin_reason = "财务过滤关闭"
+    financial_ok = True
+    if ENABLE_FINANCIAL:
+        if financial is None:
+            financial_ok = not REQUIRE_FINANCIAL
+            fin_reason = "财务数据缺失" if REQUIRE_FINANCIAL else "财务缺失放行"
+        else:
+            profit = financial.get("net_profit")
+            bps = financial.get("bps")
+            debt = financial.get("debt_ratio")
+            profit_ok = profit is not None and profit > 0
+            bps_ok = bps is not None and bps > 0
+            debt_ok = debt is None or debt < 80
+            financial_ok = profit_ok and bps_ok and debt_ok
+            fin_reason = "" if financial_ok else (
+                f"净利润={profit}, 每股净资产={bps}, 资产负债率={debt}"
+            )
+
+    turnover_pct: Optional[float] = None
+    turnover_source = "换手率过滤关闭"
+    turnover_ok = True
+
+    if ENABLE_TURNOVER:
+        gbbq_history = read_gbbq_history(code)
+        valid_gbbq = [(d, s) for d, s in gbbq_history if d <= signal_date]
+
+        if valid_gbbq:
+            gbbq_shares = valid_gbbq[-1][1]
+            target_v = values.get("volume") or 0.0
+            volume_is_lots = target_v * 100 <= gbbq_shares
+
+            if volume_is_lots:
+                turnover_pct = target_v * 100 / gbbq_shares * 100
+            else:
+                turnover_pct = target_v / gbbq_shares * 100
+
+            turnover_source = "通达信gbbq流通股本"
+        elif float_info and float_info.get("float_mv"):
+            close = values.get("close")
+            float_mv = float_info["float_mv"]
+            if close and close > 0:
+                float_shares = float_mv / close
+                turnover_pct = (values.get("volume") or 0.0) / float_shares * 100
+                turnover_source = "流通市值反推"
+        elif float_info and float_info.get("turnover") is not None:
+            turnover_pct = float_info["turnover"]
+            turnover_source = "当日换手率"
+
+        turnover_ok = turnover_pct is not None and turnover_pct < TURNOVER_MAX
+
+        if REQUIRE_TURNOVER and turnover_pct is None:
+            turnover_ok = False
+            turnover_source = "流通股本/换手率缺失"
+
+    checks = {
+        "非ST": name_ok,
+        **tech_checks,
+        "财务": financial_ok,
+        "换手": turnover_ok,
+    }
+
+    c, o, h, l, v = (ind[k] for k in ("c", "o", "h", "l", "v"))
+    ma5, ma10, ma20, ma30, ma60 = (
+        ind[k] for k in ("ma5", "ma10", "ma20", "ma30", "ma60")
+    )
+    k, d, j, v5, v20 = (ind[k] for k in ("k", "d", "j", "v5", "v20"))
+
+    change = c / c.shift(1)
+    min_change = change.rolling(FLASH_DAYS, min_periods=FLASH_DAYS).min()
+    no_flash = (c > MIN_PRICE) & (v > 0) & (min_change >= FLASH_LIMIT)
+
+    trend = (
+        (ma20 > ma30)
+        & (ma30 > ma60)
+        & (ma20 > ma20.shift(1))
+        & (ma30 > ma30.shift(1))
+    )
+    bull = (
+        (ma5 >= ma10 * 0.995)
+        & (ma10 >= ma20 * 0.995)
+        & (ma20 > ma30)
+    )
+    ma_max = pd.concat([ma5, ma10, ma20], axis=1).max(axis=1)
+    ma_min = pd.concat([ma5, ma10, ma20], axis=1).min(axis=1)
+    compact = ma_max / ma_min < 1.05
+    divergence = (
+        (c > ma5)
+        & (ma5 > ma5.shift(1))
+        & (ma10 > ma10.shift(1))
+        & (compact | (ma5 > ma10))
+    )
+    pullback20 = (l <= ma20 * PULLBACK_HIGH) & (l >= ma20 * PULLBACK_LOW)
+    pullback30 = (l <= ma30 * PULLBACK_HIGH) & (l >= ma30 * PULLBACK_LOW)
+    pullback = (
+        (pullback20 | pullback30)
+        .rolling(PULLBACK_DAYS, min_periods=1)
+        .max()
+        .fillna(0)
+        .astype(bool)
+    )
+    stabilize = (
+        (c > o)
+        & (c / c.shift(1) > 1.015)
+        & (c > ma5)
+        & (c > ma10)
+        & (c > ma20)
+    )
+    bias = (c - ma20) / ma20
+    bias_ok = (bias > 0) & (bias < 0.10)
+    volume_ok = (
+        (v > v5 * VOL_LOW)
+        & (v < v20 * VOL_HIGH)
+        & (v / v.shift(1) > VOL_RISE)
+    )
+    kdj_ok = (
+        (k > d)
+        & (j > j.shift(1))
+        & (k > KDJ_K_MIN)
+        & (k < KDJ_K_MAX)
+    )
+
+    financial_series = pd.Series(True, index=df.index)
+    turnover_series = pd.Series(True, index=df.index)
+
+    if ENABLE_FINANCIAL and financial is None and REQUIRE_FINANCIAL:
+        financial_series = pd.Series(False, index=df.index)
+
+    if ENABLE_TURNOVER:
+        if turnover_pct is None:
+            if REQUIRE_TURNOVER:
+                turnover_series = pd.Series(False, index=df.index)
+        else:
+            turnover_series = pd.Series(turnover_pct < TURNOVER_MAX, index=df.index)
+
+    raw_condition = (
+        pd.Series(name_ok, index=df.index)
+        & no_flash
+        & financial_series
+        & trend
+        & bull
+        & divergence
+        & pullback
+        & stabilize
+        & bias_ok
+        & volume_ok
+        & turnover_series
+        & kdj_ok
+    )
+    filtered = f_filter(raw_condition, FILTER_N)
+
+    detail = {
+        "code": code,
+        "name": name,
+        "signal_date": signal_date.strftime("%Y-%m-%d"),
+        **values,
+        "turnover_pct": turnover_pct,
         "turnover_source": turnover_source,
         "financial_reason": fin_reason,
         "raw_signal": bool(raw_condition.iloc[idx]),
@@ -1184,7 +1038,7 @@ def evaluate(
         "missing": [key for key, ok in checks.items() if not ok],
     }
 
-    return bool(filtered.iloc[idx]), detail, raw_condition
+    return bool(filtered.iloc[idx]), detail
 
 
 # =========================
@@ -1193,19 +1047,14 @@ def evaluate(
 def load_seen() -> set:
     if not SEEN_FILE.exists():
         return set()
-
     try:
         data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
         if isinstance(data, list):
             return {str(x) for x in data}
         if isinstance(data, dict):
-            return {
-                str(x)
-                for x in (data.get("sent") or data.get("keys") or [])
-            }
+            return {str(x) for x in (data.get("sent") or data.get("keys") or [])}
     except Exception:
         pass
-
     return set()
 
 
@@ -1226,16 +1075,12 @@ def append_signal_csv(signals: List[Dict[str, Any]]) -> None:
         "bias_pct", "turnover_pct", "turnover_source",
         "raw_signal", "missing", "financial_reason",
     ]
-
     exists = SIGNAL_CSV.exists()
-
     with SIGNAL_CSV.open("a", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         if not exists:
             writer.writeheader()
-
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
         for signal in signals:
             row = {key: signal.get(key, "") for key in fields}
             row["scan_time"] = now
@@ -1246,23 +1091,18 @@ def append_signal_csv(signals: List[Dict[str, Any]]) -> None:
 def append_diagnostic(details: List[Dict[str, Any]]) -> None:
     if not details:
         return
-
     fields = [
         "scan_time", "signal_date", "code", "name", "close",
         "ma5", "ma10", "ma20", "ma30", "ma60", "k", "d", "j",
         "bias_pct", "turnover_pct", "turnover_source",
         "raw_signal", "filtered_signal", "missing", "financial_reason",
     ]
-
     exists = DIAG_CSV.exists()
-
     with DIAG_CSV.open("a", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         if not exists:
             writer.writeheader()
-
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
         for detail in details:
             row = {key: detail.get(key, "") for key in fields}
             row["scan_time"] = now
@@ -1285,21 +1125,13 @@ def format_message(signals: List[Dict[str, Any]]) -> str:
             (
                 "MA5/10/20/30/60："
                 f"{signal['ma5']:.2f}/{signal['ma10']:.2f}/"
-                f"{signal['ma20']:.2f}/{signal['ma30']:.2f}/"
-                f"{signal['ma60']:.2f}"
+                f"{signal['ma20']:.2f}/{signal['ma30']:.2f}/{signal['ma60']:.2f}"
             ),
-            (
-                f"KDJ：K={signal['k']:.1f} "
-                f"D={signal['d']:.1f} J={signal['j']:.1f}"
-            ),
+            f"KDJ：K={signal['k']:.1f} D={signal['d']:.1f} J={signal['j']:.1f}",
             f"MA20乖离：{signal['bias_pct']:.2f}%",
         ])
-
         if signal.get("turnover_pct") is not None:
-            lines.append(
-                f"换手率：{signal['turnover_pct']:.2f}%"
-            )
-
+            lines.append(f"换手率：{signal['turnover_pct']:.2f}%")
         lines.append("")
 
     return "\n".join(lines).rstrip()
@@ -1310,22 +1142,15 @@ def send_dingtalk(message: str) -> bool:
         print("未配置推送地址，仅输出和写文件。", flush=True)
         return True
 
-    payload = {
-        "msgtype": "text",
-        "text": {"content": message},
-    }
-
+    payload = {"msgtype": "text", "text": {"content": message}}
     for attempt in range(1, DINGTALK_RETRY + 1):
         try:
             response = requests.post(
                 PUSH_URL,
                 json=payload,
                 timeout=DINGTALK_TIMEOUT,
-                headers={
-                    "Content-Type": "application/json; charset=utf-8"
-                },
+                headers={"Content-Type": "application/json; charset=utf-8"},
             )
-
             try:
                 js = response.json()
             except Exception:
@@ -1338,7 +1163,6 @@ def send_dingtalk(message: str) -> bool:
             print(f"钉钉发送失败 attempt={attempt}: {js}", flush=True)
         except Exception as exc:
             print(f"钉钉请求异常 attempt={attempt}: {exc}", flush=True)
-
         if attempt < DINGTALK_RETRY:
             time.sleep(2 * attempt)
 
@@ -1350,15 +1174,10 @@ def push_signals(signals: List[Dict[str, Any]]) -> bool:
         return True
 
     success = True
-
     for start in range(0, len(signals), DINGTALK_BATCH):
         batch = signals[start:start + DINGTALK_BATCH]
         message = format_message(batch)
-
-        print(
-            "\n" + "=" * 70 + "\n" + message + "\n" + "=" * 70,
-            flush=True,
-        )
+        print("\n" + "=" * 70 + "\n" + message + "\n" + "=" * 70, flush=True)
 
         if PUSH_TYPE.lower() == "dingtalk":
             success = send_dingtalk(message) and success
@@ -1371,49 +1190,115 @@ def push_signals(signals: List[Dict[str, Any]]) -> bool:
 # =========================
 # 主流程
 # =========================
+def prepare_daily(
+    universe: List[Tuple[str, str]],
+    target: pd.Timestamp,
+    day_index: Dict[str, Path],
+) -> Dict[str, pd.DataFrame]:
+    result: Dict[str, pd.DataFrame] = {}
+    need_online: List[str] = []
+
+    for code, _ in universe:
+        df = load_daily(code, target, day_index)
+        if df is None:
+            need_online.append(code)
+            continue
+
+        if df["date"].max() != target:
+            if USE_ONLINE_DAILY and df["date"].max() < target:
+                need_online.append(code)
+            continue
+
+        result[code] = df
+
+    print(
+        f"本地可用 {len(result)} 只；需要在线补数据 {len(need_online)} 只",
+        flush=True,
+    )
+
+    if need_online and USE_ONLINE_DAILY:
+        workers = max(1, min(ONLINE_WORKERS, len(need_online)))
+        print(f"在线补数据并发数：{workers}", flush=True)
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(fetch_online_daily, code, target): code
+                for code in need_online
+            }
+
+            for future in as_completed(futures):
+                code = futures[future]
+                done += 1
+
+                try:
+                    df = future.result()
+                    if df is not None and not df.empty:
+                        df = df[df["date"] <= target].copy()
+                        if len(df) >= MIN_BARS and df["date"].max() == target:
+                            result[code] = df
+                except Exception as exc:
+                    if done <= 20:
+                        print(f"在线补数据失败 {code}: {exc}", flush=True)
+
+                if done % 100 == 0:
+                    print(f"在线补数据进度：{done}/{len(need_online)}", flush=True)
+
+    return result
+
+
 def main() -> int:
     target = target_date()
+    start_time = time.time()
 
-    print(
-        f"目标信号日：{target.strftime('%Y-%m-%d')}；复权：{ADJUST}",
-        flush=True,
-    )
-    print(
-        f"运行模式：FORCE_TEST={FORCE_TEST or '<空=全市场>'}",
-        flush=True,
-    )
+    print(f"目标信号日：{target.strftime('%Y-%m-%d')}；复权：{ADJUST}", flush=True)
+    print(f"运行模式：FORCE_TEST={FORCE_TEST or '<空=全市场>'}", flush=True)
 
-    universe = build_universe()
-
+    day_index = local_day_index()
+    universe = build_universe(day_index)
     if not universe:
         print("股票池为空，结束。", flush=True)
         return 1
 
-    fin_df = fetch_financial() if ENABLE_FINANCIAL else pd.DataFrame()
-    float_df = fetch_float_share() if ENABLE_TURNOVER else pd.DataFrame()
+    print("加载财务数据...", flush=True)
+    fin_map = fetch_financial_map()
+    print(f"财务数据：{len(fin_map)} 只", flush=True)
+
+    print("加载流通股本/换手率数据...", flush=True)
+    float_map = fetch_float_map()
+    print(f"流通数据：{len(float_map)} 只", flush=True)
+
+    print("准备日线数据...", flush=True)
+    daily_map = prepare_daily(universe, target, day_index)
+    print(f"可扫描日线：{len(daily_map)} 只", flush=True)
 
     seen = load_seen()
     new_signals: List[Dict[str, Any]] = []
     diagnostics: List[Dict[str, Any]] = []
 
     scanned = 0
+    technical_passed = 0
     errors = 0
 
     for code, name in universe:
+        df = daily_map.get(code)
+        if df is None:
+            continue
+
         try:
-            df = load_daily(code, target)
+            ind = calc_indicators(df)
+            idx = int(df.index[df["date"] == target][0])
+            ok_tech, _, _ = technical_check(ind, idx)
 
-            if df is None or len(df) < MIN_BARS:
+            if not ok_tech:
                 continue
 
-            # 目标日没有数据时，不拿后一个交易日冒充。
-            if df["date"].max() != target:
-                continue
+            technical_passed += 1
 
-            financial = financial_at(code, target, fin_df)
-            float_info = float_at(code, target, float_df)
+            financial = financial_for_date(code, target, fin_map)
+            float_info = float_for_date(code, target, float_map)
 
-            ok, detail, _ = evaluate(
+            ok, detail = evaluate(
                 df,
                 code,
                 name,
@@ -1422,8 +1307,7 @@ def main() -> int:
                 float_info,
             )
 
-            if detail and "missing" in detail:
-                diagnostics.append(detail)
+            diagnostics.append(detail)
 
             if not ok:
                 continue
@@ -1435,20 +1319,30 @@ def main() -> int:
             new_signals.append(detail)
             scanned += 1
 
-            if scanned % 100 == 0:
-                print(f"已发现新信号 {scanned} 只", flush=True)
+            if scanned % 50 == 0:
+                print(
+                    f"已发现新信号 {scanned} 只；技术通过 {technical_passed} 只",
+                    flush=True,
+                )
         except Exception as exc:
             errors += 1
             if errors <= 20:
-                print(
-                    f"处理失败 {code} {name}: "
-                    f"{type(exc).__name__}: {exc}",
-                    flush=True,
-                )
+                print(f"处理失败 {code} {name}: {type(exc).__name__}: {exc}", flush=True)
             continue
 
+        if (technical_passed + errors) % 200 == 0:
+            elapsed = time.time() - start_time
+            print(
+                f"进度：已处理技术通过 {technical_passed} 只，"
+                f"新信号 {len(new_signals)} 只，用时 {elapsed:.1f}s",
+                flush=True,
+            )
+
+    elapsed = time.time() - start_time
     print(
-        f"扫描完成：新信号 {len(new_signals)} 只，异常 {errors} 只",
+        f"扫描完成：技术通过 {technical_passed} 只，"
+        f"新信号 {len(new_signals)} 只，异常 {errors} 只，"
+        f"总用时 {elapsed:.1f}s",
         flush=True,
     )
 
@@ -1456,15 +1350,10 @@ def main() -> int:
 
     if new_signals:
         success = push_signals(new_signals)
-
         if success:
             append_signal_csv(new_signals)
-
             for signal in new_signals:
-                seen.add(
-                    f"{signal['code']}|{signal['signal_date']}"
-                )
-
+                seen.add(f"{signal['code']}|{signal['signal_date']}")
             save_seen(seen)
         else:
             print("推送失败，未写入去重状态；下次会重试。", flush=True)
