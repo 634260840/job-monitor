@@ -227,10 +227,26 @@ def latest_trade_date_int():
 
 
 # ===================== 通达信本地数据 =====================
+def tdx_lday_dir(market: str) -> str:
+    """兼容两种解压结构：
+    1. 通达信标准结构：TDX_DIR/vipdoc/sh/lday
+    2. hsjday.zip 直接解压：TDX_DIR/sh/lday 或 TDX_DIR/sh
+    """
+    candidates = [
+        os.path.join(TDX_DIR, "vipdoc", market, "lday"),
+        os.path.join(TDX_DIR, market, "lday"),
+        os.path.join(TDX_DIR, market),
+    ]
+    for folder in candidates:
+        if os.path.isdir(folder) and glob.glob(os.path.join(folder, "*.day")):
+            return folder
+    return candidates[0]
+
+
 def get_local_latest_date():
     latest = 0
     for market in ("sh", "sz"):
-        folder = os.path.join(TDX_DIR, "vipdoc", market, "lday")
+        folder = tdx_lday_dir(market)
         if not os.path.isdir(folder):
             continue
         files = glob.glob(os.path.join(folder, "*.day"))
@@ -275,9 +291,13 @@ def download_and_update():
                 base = os.path.basename(name)
                 base_low = base.lower()
                 if base_low.startswith("sh"):
-                    dest_dir = os.path.join(TDX_DIR, "vipdoc", "sh", "lday")
+                    dest_dir = tdx_lday_dir("sh")
+                    if not os.path.basename(dest_dir).lower() == "lday":
+                        dest_dir = os.path.join(TDX_DIR, "vipdoc", "sh", "lday")
                 elif base_low.startswith("sz"):
-                    dest_dir = os.path.join(TDX_DIR, "vipdoc", "sz", "lday")
+                    dest_dir = tdx_lday_dir("sz")
+                    if not os.path.basename(dest_dir).lower() == "lday":
+                        dest_dir = os.path.join(TDX_DIR, "vipdoc", "sz", "lday")
                 else:
                     continue
                 os.makedirs(dest_dir, exist_ok=True)
@@ -303,6 +323,21 @@ def ensure_local_data(force_check=False, reason="启动"):
         return True
 
     print(f"检查本地通达信日线数据({reason})...", flush=True)
+    existing_count = 0
+    for market in ("sh", "sz"):
+        existing_count += len(glob.glob(os.path.join(tdx_lday_dir(market), "*.day")))
+    print(f"当前可用日线文件数: {existing_count}", flush=True)
+
+    # GitHub Actions 工作流已经下载并解压，或者本地目录已有大量文件时，
+    # 不重复下载 531MB 压缩包。
+    if existing_count >= 1000:
+        latest = get_local_latest_date()
+        print(f"本地已有日线，跳过重复下载；最新日期={latest}", flush=True)
+        LAST_UPDATE_CHECK_DATE = today
+        if latest > 0:
+            LAST_DATA_UPDATE_DATE = today
+        return True
+
     if local_data_is_fresh():
         print(f"本地日线已是最新({get_local_latest_date()})", flush=True)
         LAST_UPDATE_CHECK_DATE = today
@@ -399,7 +434,7 @@ def build_universe(force=False):
         print("扫描通达信 day 文件作为股票池...", flush=True)
         code_set = set()
         for market in ("sh", "sz"):
-            pattern = os.path.join(TDX_DIR, market, "lday", f"{market}*.day")
+            pattern = os.path.join(tdx_lday_dir(market), f"{market}*.day")
             for path in glob.glob(pattern):
                 code = os.path.basename(path)[2:8]
                 if is_main_board(code):
@@ -423,7 +458,7 @@ def build_universe(force=False):
     code_set = set()
     if TDX_DIR and os.path.isdir(TDX_DIR):
         for market in ("sh", "sz"):
-            pattern = os.path.join(TDX_DIR, "vipdoc", market, "lday", f"{market}*.day")
+            pattern = os.path.join(tdx_lday_dir(market), f"{market}*.day")
             for path in glob.glob(pattern):
                 base = os.path.basename(path)
                 code = base[2:8]
@@ -1508,7 +1543,7 @@ def main():
             for code, name in universe:
                 market = "sh" if code.startswith(("6", "9")) else "sz"
                 path = os.path.join(
-                    TDX_DIR, "vipdoc", market, "lday", f"{market}{code}.day"
+                    tdx_lday_dir(market), f"{market}{code}.day"
                 )
                 df = read_tdx_day(path, tail=260)
                 if df is None or not is_recent(df, 45):
