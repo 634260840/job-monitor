@@ -1,174 +1,226 @@
-name: xiaohan-ma-monitor
+name: 小韩均线回踩监控
 
 on:
+  schedule:
+    # GitHub Actions 的 cron 使用 UTC。
+    # 北京时间 = UTC + 8。
+    # 09:15 集合竞价前
+    - cron: "15 1 * * 1-5"
+
+    # 09:20、09:25
+    - cron: "20,25 1 * * 1-5"
+
+    # 09:30-11:29，每 5 分钟
+    - cron: "3,8,13,18,23,28,33,38,43,48,53,58 1-3 * * 1-5"
+
+    # 11:30
+    - cron: "0 3 * * 1-5"
+
+    # 13:00-14:55，每 5 分钟
+    - cron: "0,5,10,15,20,25,30,35,40,45,50,55 5-6 * * 1-5"
+
+    # 14:57
+    - cron: "57 6 * * 1-5"
+
+    # 15:00
+    - cron: "0 7 * * 1-5"
+
+    # 15:05，盘后核对
+    - cron: "5 7 * * 1-5"
+
+    # 16:30，盘后最终扫描
+    - cron: "30 8 * * 1-5"
+
   workflow_dispatch:
     inputs:
       force_test:
-        description: "测试模式：留空=全市场正式监控；匹配=只扫描 TEST_CODES；买=强制发信号测试"
+        description: "测试模式：留空=全市场；匹配=只扫描测试股票；买=强制发送测试消息"
         required: false
         default: ""
+        type: string
+
+      tdx_tag:
+        description: "Release 中 hsjday.zip 所在的 Tag"
+        required: false
+        default: "tdx-data"
+        type: string
+
       scan_once:
-        description: "是否只扫描一轮后退出"
+        description: "是否只扫描一次，不按交易时间循环"
         required: false
         default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
 
-  # cron 全部为 UTC，北京时间 = UTC + 8。
-  schedule:
-    # 北京时间 09:15
-    - cron: "15 1 * * 1-5"
+permissions:
+  contents: write
 
-    # 北京时间 09:20、09:25
-    - cron: "20,25 1 * * 1-5"
-
-    # 北京时间 09:30-11:29，每 5 分钟
-    - cron: "3,8,13,18,23,28,33,38,43,48,53,58 1-3 * * 1-5"
-
-    # 北京时间 11:30
-    - cron: "0 3 * * 1-5"
-
-    # 北京时间 13:00-14:55，每 5 分钟
-    - cron: "0,5,10,15,20,25,30,35,40,45,50,55 5-6 * * 1-5"
-
-    # 北京时间 14:57
-    - cron: "57 6 * * 1-5"
-
-    # 北京时间 15:00
-    - cron: "0 7 * * 1-5"
-
-    # 北京时间 15:05
-    - cron: "5 7 * * 1-5"
-
-    # 北京时间 16:30，尝试获取盘后完整日线
-    - cron: "30 8 * * 1-5"
+concurrency:
+  group: xiaohan-ma-monitor
+  cancel-in-progress: true
 
 jobs:
-  monitor-xiaohan-ma:
+  monitor:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     timeout-minutes: 30
 
-    steps:
-      - uses: actions/checkout@v4
+    env:
+      TZ: Asia/Shanghai
+      FORCE_TEST: ${{ github.event.inputs.force_test || '' }}
+      SCAN_ONCE: ${{ github.event.inputs.scan_once || 'true' }}
+      TDX_TAG: ${{ github.event.inputs.tdx_tag || 'tdx-data' }}
+      TDX_ASSET: hsjday.zip
+      TDX_CACHE_DIR: ${{ github.workspace }}/tdx_data
+      XIAOHAN_PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL || '' }}
+      XIAOHAN_PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE || 'dingtalk' }}
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
+          cache: "pip"
 
-      - name: Install dependencies
+      - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pandas numpy requests
+          python -m pip install requests pandas numpy
 
-      - name: Restore TDX daily cache
-        id: tdx-cache
+      - name: 恢复通达信日线缓存
+        id: cache-tdx
         uses: actions/cache@v4
         with:
-          path: |
-            tdx_data
-            update_tmp/hsjday.zip
-          key: tdx-hsjday-v2
+          path: ${{ env.TDX_CACHE_DIR }}
+          key: tdx-release-v4
           restore-keys: |
-            tdx-hsjday-
+            tdx-release-
 
-      - name: Download and extract TDX daily data if cache missed
-        if: steps.tdx-cache.outputs.cache-hit != 'true'
+      - name: 检查现有日线文件
+        id: check-existing
         run: |
-          mkdir -p update_tmp tdx_data
-          curl -L --fail --retry 3 --connect-timeout 20 \
-            -A "Mozilla/5.0" \
-            -o update_tmp/hsjday.zip \
-            "https://data.tdx.com.cn/vipdoc/hsjday.zip"
+          set -euo pipefail
 
-          python - <<'PY'
-          import os
-          import zipfile
-          import shutil
+          mkdir -p "$TDX_CACHE_DIR"
 
-          zip_path = "update_tmp/hsjday.zip"
-          count = 0
+          count=$(find "$TDX_CACHE_DIR" -type f -name '*.day' 2>/dev/null | wc -l | tr -d ' ')
+          echo "existing_day_files=$count" >> "$GITHUB_OUTPUT"
+          echo "现有 .day 文件数量: $count"
 
-          with zipfile.ZipFile(zip_path) as z:
-              for name in z.namelist():
-                  if not name.lower().endswith(".day"):
-                      continue
+          if [ "$count" -gt 1000 ]; then
+            echo "has_data=true" >> "$GITHUB_OUTPUT"
+            echo "检测到已有日线数据，跳过下载。"
+          else
+            echo "has_data=false" >> "$GITHUB_OUTPUT"
+            echo "日线文件不足，准备从 GitHub Release 下载。"
+          fi
 
-                  base = os.path.basename(name).lower()
-                  if base.startswith("sh"):
-                      dest_dir = os.path.join("tdx_data", "sh", "lday")
-                  elif base.startswith("sz"):
-                      dest_dir = os.path.join("tdx_data", "sz", "lday")
-                  else:
-                      continue
-
-                  os.makedirs(dest_dir, exist_ok=True)
-
-                  with z.open(name) as src, open(
-                      os.path.join(dest_dir, os.path.basename(name)),
-                      "wb"
-                  ) as dst:
-                      shutil.copyfileobj(src, dst)
-
-                  count += 1
-
-          print("解压日线文件数:", count)
-
-          if count == 0:
-              raise SystemExit("没有解压出任何 sh/sz .day 文件")
-          PY
-
-      - name: Verify TDX daily data
+      - name: 从 GitHub Release 下载日线包
+        if: steps.check-existing.outputs.has_data != 'true'
         run: |
-          python - <<'PY'
-          import glob
+          set -euo pipefail
 
-          files = (
-              glob.glob("tdx_data/sh/lday/*.day")
-              + glob.glob("tdx_data/sz/lday/*.day")
-          )
+          ASSET_URL="https://github.com/${{ github.repository }}/releases/download/${TDX_TAG}/${TDX_ASSET}"
+          ZIP_PATH="$TDX_CACHE_DIR/${TDX_ASSET}"
 
-          print("现有日线文件数:", len(files))
+          echo "下载地址: $ASSET_URL"
+          echo "Tag: $TDX_TAG"
+          echo "文件: $TDX_ASSET"
 
-          if not files:
-              raise SystemExit("tdx_data 中没有 .day 文件")
-          PY
+          mkdir -p "$TDX_CACHE_DIR"
 
-      - name: Run XiaoHan MA monitor
-        env:
-          PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE }}
-          PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL }}
+          curl -L \
+            --fail \
+            --retry 8 \
+            --retry-delay 5 \
+            --retry-all-errors \
+            --connect-timeout 20 \
+            --max-time 1200 \
+            -C - \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -o "$ZIP_PATH" \
+            "$ASSET_URL"
 
-          # 留空：全市场正式监控
-          # 匹配：只扫描 TEST_CODES
-          # 买：强制测试钉钉
-          FORCE_TEST: ${{ github.event.inputs.force_test || '' }}
+          echo "下载完成，文件大小："
+          du -h "$ZIP_PATH"
 
-          TEST_CODES: "601018,600626,600801,600519"
-          MATCH_ONCE: "true"
+          echo "校验 ZIP 完整性..."
+          unzip -t "$ZIP_PATH" >/tmp/unzip_test.log || {
+            echo "::error::ZIP 校验失败，可能下载不完整。"
+            tail -n 50 /tmp/unzip_test.log
+            exit 1
+          }
 
-          SCAN_ONCE: ${{ github.event_name == 'schedule' && 'true' || (github.event.inputs.scan_once || 'true') }}
+          echo "解压日线文件..."
+          unzip -q -o "$ZIP_PATH" -d "$TDX_CACHE_DIR"
 
-          FORCE_TRADING_TIME: "false"
-          ALLOW_ONLINE_DAILY: "true"
-          ENABLE_FINANCIAL_FILTER: "false"
-          ENABLE_TURNOVER_FILTER: "false"
+          count=$(find "$TDX_CACHE_DIR" -type f -name '*.day' | wc -l | tr -d ' ')
+          echo "解压后 .day 文件数量: $count"
 
-          TDX_DIR: ${{ github.workspace }}/tdx_data
-          TZ: "Asia/Shanghai"
-        run: python monitor_xiaohan_ma.py
+          if [ "$count" -lt 1000 ]; then
+            echo "::error::解压后日线文件数量异常，当前只有 $count 个。"
+            find "$TDX_CACHE_DIR" -maxdepth 3 -type d | head -50
+            exit 1
+          fi
 
-      - name: Save seen ids
+      - name: 输出日线目录结构
+        run: |
+          set -euo pipefail
+
+          echo "日线文件总数:"
+          find "$TDX_CACHE_DIR" -type f -name '*.day' | wc -l
+
+          echo "前 20 个日线文件:"
+          find "$TDX_CACHE_DIR" -type f -name '*.day' | head -20
+
+          echo "各市场目录文件数:"
+          for market in sh sz bj; do
+            if [ -d "$TDX_CACHE_DIR/$market/lday" ]; then
+              echo "$market: $(find "$TDX_CACHE_DIR/$market/lday" -type f -name '*.day' | wc -l)"
+            else
+              echo "$market: 目录不存在"
+            fi
+          done
+
+      - name: 运行小韩均线监控
+        run: |
+          set -euo pipefail
+
+          if [ -z "${XIAOHAN_PUSH_URL:-}" ]; then
+            echo "::warning::未配置 XIAOHAN_PUSH_URL/PUSH_URL，信号只会打印和写日志，不会发送钉钉。"
+          fi
+
+          python monitor_xiaohan_ma.py
+
+      - name: 上传运行日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaohan-monitor-log
+          path: |
+            *.log
+            *.txt
+            *.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: 提交去重状态和信号记录
         if: always()
         run: |
-          git config user.name "xiaohan-bot"
-          git config user.email "xiaohan-bot@local"
+          set -euo pipefail
 
-          git add seen_xiaohan_ma.json 小韩MA信号记录.txt 小韩MA盘中候选.txt 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A || true
 
           if git diff --cached --quiet; then
-            echo "No signal state changes."
+            echo "没有状态文件变化，跳过提交。"
           else
-            git commit -m "update xiaohan ma signal state"
-            git push
+            git commit -m "update xiaohan monitor state"
+            git push origin HEAD:main
           fi
