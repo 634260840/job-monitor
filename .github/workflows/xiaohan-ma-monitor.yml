@@ -33,7 +33,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install pandas numpy requests
 
       - name: Run XiaoHan MA monitor
         env:
@@ -43,13 +43,15 @@ jobs:
           SCAN_ONCE: ${{ github.event.inputs.scan_once || 'true' }}
           FORCE_TRADING_TIME: "false"
           ALLOW_ONLINE_DAILY: "true"
+          ENABLE_FINANCIAL_FILTER: "false"
+          ENABLE_TURNOVER_FILTER: "false"
         run: python monitor_xiaohan_ma.py
 
       - name: Save seen ids
         run: |
           git config user.name "xiaohan-bot"
           git config user.email "xiaohan-bot@local"
-          git add seen_xiaohan_ma.json 信号记录.txt 盘中候选.txt 2>/dev/null || true
+          git add seen_xiaohan_ma.json 小韩MA信号记录.txt 小韩MA盘中候选.txt 信号记录.txt 盘中候选.txt 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "No signal state changes."
           else
