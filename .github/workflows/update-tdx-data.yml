@@ -3,7 +3,7 @@ name: 更新通达信日线数据
 on:
   schedule:
     # GitHub Actions 使用 UTC。
-    # 北京时间 18:30 = UTC 10:30
+    # 北京时间 18:05 = UTC 10:05
     - cron: "30 10 * * 1-5"
 
   workflow_dispatch:
