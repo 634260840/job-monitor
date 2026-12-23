@@ -9,7 +9,6 @@ import csv
 import json
 import os
 import re
-import sys
 import time
 import traceback
 from datetime import datetime, timedelta
@@ -64,14 +63,21 @@ SCAN_DATE = os.getenv("SCAN_DATE", "").strip()
 LOOKBACK_BARS = env_int("LOOKBACK_BARS", 320)
 MIN_BARS = env_int("MIN_BARS", 90)
 MAX_STOCKS = env_int("MAX_STOCKS", 0)
+
 TEST_CODES = [
     x.strip().zfill(6)
     for x in os.getenv("TEST_CODES", "").split(",")
     if x.strip()
 ]
+
+# 兼容原工作流：FORCE_TEST 可能是“匹配”“买”等字符串。
+# 只有明确为“匹配”时，才使用 TEST_CODES 限制股票池。
+FORCE_TEST = os.getenv("FORCE_TEST", "").strip()
+
 USE_LOCAL_DAY = env_bool("USE_LOCAL_DAY", True)
 USE_ONLINE_DAILY = env_bool("USE_ONLINE_DAILY", True)
-ADJUST = os.getenv("ADJUST", "qfq").strip().lower()
+ADJUST = os.getenv("ADJUST", "none").strip().lower()
+
 ENABLE_FINANCIAL = env_bool("ENABLE_FINANCIAL", True)
 ENABLE_TURNOVER = env_bool("ENABLE_TURNOVER", True)
 REQUIRE_FINANCIAL = env_bool("REQUIRE_FINANCIAL", True)
@@ -155,14 +161,17 @@ def safe_float(value: Any) -> Optional[float]:
 def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
+
     cols = ["date", "open", "high", "low", "close", "volume"]
     missing = [c for c in cols if c not in df.columns]
     if missing:
         raise ValueError(f"日线缺少字段: {missing}")
+
     out = df[cols].copy()
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     for c in ["open", "high", "low", "close", "volume"]:
         out[c] = pd.to_numeric(out[c], errors="coerce")
+
     out = out.dropna(subset=["date", "open", "high", "low", "close", "volume"])
     out = out.sort_values("date").drop_duplicates("date", keep="last")
     return out.reset_index(drop=True)
@@ -171,6 +180,7 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 def latest_trade_date(now: Optional[datetime] = None) -> pd.Timestamp:
     now = now or datetime.now()
     d = now.date()
+
     if now.weekday() == 5:
         d -= timedelta(days=1)
     elif now.weekday() == 6:
@@ -182,6 +192,7 @@ def latest_trade_date(now: Optional[datetime] = None) -> pd.Timestamp:
     else:
         while d.weekday() >= 5:
             d -= timedelta(days=1)
+
     return pd.Timestamp(d)
 
 
@@ -218,16 +229,19 @@ def _eastmoney_name_map() -> Dict[str, str]:
                     diff = list(diff.values())
                 if not diff:
                     break
+
                 for row in diff:
                     code = normalize_code(row.get("f12"))
                     name = str(row.get("f14") or "").strip()
                     if code and name and name != code:
                         result[code] = name
+
                 if len(diff) < 1000:
                     break
             except Exception:
                 break
             time.sleep(0.02)
+
     return result
 
 
@@ -239,6 +253,7 @@ def _tdx_day_codes() -> Dict[str, str]:
         TDX_DIR / "sh" / "lday",
         TDX_DIR / "sz" / "lday",
     ]
+
     for root in roots:
         if not root.exists():
             continue
@@ -246,23 +261,37 @@ def _tdx_day_codes() -> Dict[str, str]:
             code = normalize_code(path.name)
             if is_main_board(code):
                 result[code] = ""
+
     return result
 
 
 def build_universe() -> List[Tuple[str, str]]:
-    if TEST_CODES:
+    # 只有明确进入“匹配”测试模式时，才限制为 TEST_CODES。
+    # FORCE_TEST 为空、买或其他值时，都按全市场扫描。
+    if FORCE_TEST == "匹配" and TEST_CODES:
         codes = TEST_CODES
+        print(
+            f"匹配测试模式：只扫描 {len(codes)} 只指定股票",
+            flush=True,
+        )
     else:
         codes = list(_tdx_day_codes().keys())
+
         if not codes:
             try:
                 name_map = _eastmoney_name_map()
                 codes = [c for c in name_map if is_main_board(c)]
             except Exception:
                 codes = []
+
         if not codes and UNIVERSE_FILE.exists():
             df = pd.read_csv(UNIVERSE_FILE, dtype={"code": str})
             codes = [normalize_code(x) for x in df["code"].tolist()]
+
+        print(
+            f"全市场模式：从本地日线/在线股票池取得 {len(codes)} 个代码",
+            flush=True,
+        )
 
     name_map = _eastmoney_name_map()
     universe: List[Tuple[str, str]] = []
@@ -282,7 +311,9 @@ def build_universe() -> List[Tuple[str, str]]:
 
     try:
         pd.DataFrame(universe, columns=["code", "name"]).to_csv(
-            UNIVERSE_FILE, index=False, encoding="utf-8-sig"
+            UNIVERSE_FILE,
+            index=False,
+            encoding="utf-8-sig",
         )
     except Exception:
         pass
@@ -297,7 +328,9 @@ def build_universe() -> List[Tuple[str, str]]:
 def struct_unpack_day(buf: bytes):
     import struct
     try:
-        d, o, h, l, c, amount, vol, _ = struct.unpack("<IIIIIfII", buf)
+        d, o, h, l, c, amount, vol, _ = struct.unpack(
+            "<IIIIIfII", buf
+        )
         if d < 19900101:
             return None
         return (
@@ -321,6 +354,7 @@ def read_tdx_day(code: str) -> Optional[pd.DataFrame]:
         TDX_DIR / "vipdoc" / prefix / "lday" / f"*{code}.day",
         TDX_DIR / prefix / "lday" / f"*{code}.day",
     ]
+
     path = next((p for p in candidates if p.exists()), None)
     if path is None:
         return None
@@ -355,7 +389,13 @@ def fetch_online_daily(
     if not USE_ONLINE_DAILY:
         return None
 
-    fqt = {"none": "0", "raw": "0", "qfq": "1", "hfq": "2"}.get(ADJUST, "1")
+    fqt = {
+        "none": "0",
+        "raw": "0",
+        "qfq": "1",
+        "hfq": "2",
+    }.get(ADJUST, "0")
+
     end = end_date or latest_trade_date()
     params = {
         "secid": secid(code),
@@ -367,6 +407,7 @@ def fetch_online_daily(
         "end": end.strftime("%Y%m%d"),
         "lmt": str(LOOKBACK_BARS),
     }
+
     url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     headers = {
         "User-Agent": "Mozilla/5.0",
@@ -375,10 +416,16 @@ def fetch_online_daily(
 
     for attempt in range(2):
         try:
-            r = requests.get(url, params=params, headers=headers, timeout=15)
+            r = requests.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=15,
+            )
             js = r.json()
             klines = ((js or {}).get("data") or {}).get("klines") or []
             rows = []
+
             for line in klines:
                 p = str(line).split(",")
                 if len(p) < 6:
@@ -391,8 +438,10 @@ def fetch_online_daily(
                     float(p[2]),
                     float(p[5]),
                 ))
+
             if len(rows) < MIN_BARS:
                 return None
+
             return clean_dataframe(pd.DataFrame(
                 rows,
                 columns=["date", "open", "high", "low", "close", "volume"],
@@ -400,6 +449,7 @@ def fetch_online_daily(
         except Exception:
             if attempt == 0:
                 time.sleep(0.5)
+
     return None
 
 
@@ -414,12 +464,14 @@ def read_gbbq_share_history(code: str) -> List[Tuple[pd.Timestamp, float]]:
         return []
 
     result: List[Tuple[pd.Timestamp, float]] = []
+
     try:
         text = path.read_text(encoding="gbk", errors="ignore")
         for line in text.splitlines():
             parts = line.split(",")
             if len(parts) < 10 or normalize_code(parts[0]) != code:
                 continue
+
             try:
                 date = pd.Timestamp(str(parts[1]))
                 candidates = []
@@ -463,15 +515,18 @@ def load_daily(code: str, target: pd.Timestamp) -> Optional[pd.DataFrame]:
     if df is None or df.empty:
         return None
 
+    # 不允许使用目标日期之后的数据。
     df = df[df["date"] <= target].copy()
     if len(df) < MIN_BARS:
         return None
 
     df = df.tail(LOOKBACK_BARS).reset_index(drop=True)
+
     try:
         df.to_csv(cache_path, index=False, encoding="utf-8-sig")
     except Exception:
         pass
+
     return df
 
 
@@ -481,6 +536,7 @@ def load_daily(code: str, target: pd.Timestamp) -> Optional[pd.DataFrame]:
 def latest_quarter_dates(now: Optional[datetime] = None) -> List[str]:
     now = now or datetime.now()
     dates: List[str] = []
+
     for year in (now.year, now.year - 1, now.year - 2):
         for month, day in ((3, 31), (6, 30), (9, 30), (12, 31)):
             try:
@@ -488,6 +544,7 @@ def latest_quarter_dates(now: Optional[datetime] = None) -> List[str]:
                     dates.append(f"{year}{month:02d}{day:02d}")
             except ValueError:
                 pass
+
     return list(dict.fromkeys(dates))
 
 
@@ -555,6 +612,7 @@ def fetch_financial() -> pd.DataFrame:
                 tmp = ak.stock_yjbb_em(date=report)
                 if tmp is None or tmp.empty:
                     continue
+
                 code_col = next(
                     (c for c in tmp.columns if "代码" in str(c)),
                     None,
@@ -570,6 +628,7 @@ def fetch_financial() -> pd.DataFrame:
                     (c for c in tmp.columns if "每股净资产" in str(c)),
                     None,
                 )
+
                 if code_col and profit_col:
                     for _, r in tmp.iterrows():
                         all_rows.append({
@@ -634,6 +693,7 @@ def financial_at(
 
     sub = sub.sort_values(["report_date", "announce_dt"])
     row = sub.iloc[-1]
+
     return {
         "net_profit": safe_float(row.get("net_profit")),
         "bps": safe_float(row.get("bps")),
@@ -954,6 +1014,7 @@ def evaluate(
             turnover_source = "通达信gbbq流通股本"
         else:
             float_mv = float_info.get("float_mv") if float_info else None
+
             if float_mv and float_mv > 0:
                 float_shares = float_mv / c
                 turnover_series = v / float_shares * 100
@@ -1054,6 +1115,7 @@ def evaluate(
 def load_seen() -> set:
     if not SEEN_FILE.exists():
         return set()
+
     try:
         data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
         if isinstance(data, list):
@@ -1065,6 +1127,7 @@ def load_seen() -> set:
             }
     except Exception:
         pass
+
     return set()
 
 
@@ -1091,8 +1154,8 @@ def append_signal_csv(signals: List[Dict[str, Any]]) -> None:
         writer = csv.DictWriter(f, fieldnames=fields)
         if not exists:
             writer.writeheader()
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         for s in signals:
             row = {k: s.get(k, "") for k in fields}
             row["scan_time"] = now
@@ -1116,8 +1179,8 @@ def append_diagnostic(details: List[Dict[str, Any]]) -> None:
         writer = csv.DictWriter(f, fieldnames=fields)
         if not exists:
             writer.writeheader()
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         for d in details:
             row = {k: d.get(k, "") for k in fields}
             row["scan_time"] = now
@@ -1145,8 +1208,10 @@ def format_message(signals: List[Dict[str, Any]]) -> str:
             f"KDJ：K={s['k']:.1f} D={s['d']:.1f} J={s['j']:.1f}",
             f"MA20乖离：{s['bias_pct']:.2f}%",
         ])
+
         if s.get("turnover_pct") is not None:
             lines.append(f"换手率：{s['turnover_pct']:.2f}%")
+
         lines.append("")
 
     return "\n".join(lines).rstrip()
@@ -1196,6 +1261,7 @@ def push_signals(signals: List[Dict[str, Any]]) -> bool:
     for i in range(0, len(signals), DINGTALK_BATCH):
         batch = signals[i:i + DINGTALK_BATCH]
         msg = format_message(batch)
+
         print(
             "\n" + "=" * 70 + "\n" + msg + "\n" + "=" * 70,
             flush=True,
@@ -1216,6 +1282,10 @@ def main() -> int:
     target = target_date()
     print(
         f"目标信号日：{target.strftime('%Y-%m-%d')}；复权：{ADJUST}",
+        flush=True,
+    )
+    print(
+        f"运行模式：FORCE_TEST={FORCE_TEST or '<空=全市场>'}",
         flush=True,
     )
 
@@ -1239,6 +1309,7 @@ def main() -> int:
             if df is None or len(df) < MIN_BARS:
                 continue
 
+            # 目标日没有数据时，不使用后一日或其他日期冒充。
             if df["date"].max() != target:
                 continue
 
