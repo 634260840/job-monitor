@@ -4,32 +4,53 @@ on:
   workflow_dispatch:
     inputs:
       force_test:
-        description: "测试模式：留空=正式监控；匹配=只扫描指定股票；买=强制发信号测试"
+        description: "测试模式：留空=全市场正式监控；匹配=只扫描 TEST_CODES；买=强制发信号测试"
         required: false
         default: ""
       scan_once:
-        description: "是否只扫描一次后退出"
+        description: "是否只扫描一轮后退出"
         required: false
         default: "true"
 
-  # GitHub Actions 使用 UTC；北京时间 = UTC + 8。
-  # 覆盖北京时间 09:25-11:30、13:00-15:05。
-  # 避开整点、半点，降低 GitHub Actions 排队延迟的影响。
+  # 以下 cron 全部为 UTC。
+  # 北京时间 = UTC + 8。
+  #
+  # A股时间：
+  # 09:15-09:25 开盘集合竞价
+  # 09:30-11:30 上午连续竞价
+  # 13:00-14:57 下午连续竞价
+  # 14:57-15:00 收盘集合竞价
+  # 15:00 收盘
+  #
+  # 15:05 再跑一次，用于确认收盘价。
+  # 16:30 再跑一次，用于尝试使用通达信当日盘后日线。
   schedule:
-    # 北京时间 09:25，集合竞价结束后启动
-    - cron: "25 1 * * 1-5"
+    # 北京时间 09:15，开盘集合竞价开始
+    - cron: "15 1 * * 1-5"
 
-    # 北京时间 09:30-11:29，每 5 分钟执行一次
+    # 北京时间 09:20、09:25
+    - cron: "20,25 1 * * 1-5"
+
+    # 北京时间 09:30-11:29，每 5 分钟
     - cron: "3,8,13,18,23,28,33,38,43,48,53,58 1-3 * * 1-5"
 
-    # 北京时间 11:30，上午盘最后一次扫描
+    # 北京时间 11:30
     - cron: "0 3 * * 1-5"
 
-    # 北京时间 13:00-14:59，每 5 分钟执行一次
-    - cron: "3,8,13,18,23,28,33,38,43,48,53,58 5-6 * * 1-5"
+    # 北京时间 13:00-14:55，每 5 分钟
+    - cron: "0,5,10,15,20,25,30,35,40,45,50,55 5-6 * * 1-5"
 
-    # 北京时间 15:00、15:05，收盘后检查
-    - cron: "0,5 7 * * 1-5"
+    # 北京时间 14:57，收盘集合竞价开始
+    - cron: "57 6 * * 1-5"
+
+    # 北京时间 15:00，收盘
+    - cron: "0 7 * * 1-5"
+
+    # 北京时间 15:05，收盘后复核
+    - cron: "5 7 * * 1-5"
+
+    # 北京时间 16:30，尝试等待通达信当日完整日线
+    - cron: "30 8 * * 1-5"
 
 jobs:
   monitor-xiaohan-ma:
@@ -58,7 +79,7 @@ jobs:
           path: |
             tdx_data
             update_tmp/hsjday.zip
-          key: tdx-hsjday-v1
+          key: tdx-hsjday-v2
           restore-keys: |
             tdx-hsjday-
 
@@ -70,6 +91,7 @@ jobs:
             -A "Mozilla/5.0" \
             -o update_tmp/hsjday.zip \
             "https://data.tdx.com.cn/vipdoc/hsjday.zip"
+
           python - <<'PY'
           import os
           import zipfile
@@ -127,18 +149,31 @@ jobs:
         env:
           PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE }}
           PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL }}
+
+          # 留空就是全市场正式监控。
+          # 手动运行时可输入：
+          #   空      = 全市场
+          #   匹配    = 只扫描 TEST_CODES
+          #   买      = 强制测试发送
           FORCE_TEST: ${{ github.event.inputs.force_test || '' }}
 
-          # 定时任务每次只扫描一轮后退出。
-          # 手动运行时可以通过 workflow_dispatch 输入 scan_once。
+          # 匹配模式下的测试股票；正式全市场模式不会使用。
+          TEST_CODES: "601018,600626,600801,600519"
+          MATCH_ONCE: "true"
+
           SCAN_ONCE: ${{ github.event_name == 'schedule' && 'true' || (github.event.inputs.scan_once || 'true') }}
 
-          # 这里不强制交易时间，由 Python 内部根据当前时间判断。
+          # 由 Python 按北京时间判断是否处于交易时段。
           FORCE_TRADING_TIME: "false"
+
+          # 盘后允许在线补当天日线。
           ALLOW_ONLINE_DAILY: "true"
+
           ENABLE_FINANCIAL_FILTER: "false"
           ENABLE_TURNOVER_FILTER: "false"
+
           TDX_DIR: ${{ github.workspace }}/tdx_data
+          TZ: "Asia/Shanghai"
         run: python monitor_xiaohan_ma.py
 
       - name: Save seen ids
@@ -147,7 +182,6 @@ jobs:
           git config user.name "xiaohan-bot"
           git config user.email "xiaohan-bot@local"
 
-          # 只提交本任务的状态和日志，避免影响其他监控任务。
           git add seen_xiaohan_ma.json 小韩MA信号记录.txt 小韩MA盘中候选.txt 2>/dev/null || true
 
           if git diff --cached --quiet; then
