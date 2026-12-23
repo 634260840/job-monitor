@@ -1,0 +1,351 @@
+name: 更新通达信日线数据
+
+on:
+  schedule:
+    # GitHub Actions 使用 UTC。
+    # 北京时间 17:00 = UTC 09:00
+    - cron: "0 9 * * 1-5"
+
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制更新，即使源文件大小或日期没有变化"
+        required: false
+        default: false
+        type: boolean
+
+      release_tag:
+        description: "要覆盖更新的 Release 标签"
+        required: false
+        default: "tdx-data"
+        type: string
+
+      asset_name:
+        description: "Release 中的 ZIP 文件名"
+        required: false
+        default: "hsjday.zip"
+        type: string
+
+      source_url:
+        description: "通达信日线源地址"
+        required: false
+        default: "https://data.tdx.com.cn/vipdoc/hsjday.zip"
+        type: string
+
+      cache_version:
+        description: "主监控工作流使用的缓存版本"
+        required: false
+        default: "v6"
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: update-tdx-data
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      TZ: Asia/Shanghai
+      RELEASE_TAG: ${{ inputs.release_tag || 'tdx-data' }}
+      ASSET_NAME: ${{ inputs.asset_name || 'hsjday.zip' }}
+      SOURCE_URL: ${{ inputs.source_url || 'https://data.tdx.com.cn/vipdoc/hsjday.zip' }}
+      FORCE_UPDATE: ${{ inputs.force || false }}
+      CACHE_VERSION: ${{ inputs.cache_version || 'v6' }}
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 准备目录
+        run: |
+          set -euo pipefail
+
+          mkdir -p tdx_update
+          cd tdx_update
+
+          echo "更新时间：$(date '+%Y-%m-%d %H:%M:%S %Z')"
+          echo "源地址：$SOURCE_URL"
+          echo "Release：$RELEASE_TAG"
+          echo "资产名：$ASSET_NAME"
+
+      - name: 获取当前 Release 资产信息
+        id: release_info
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          cd tdx_update
+
+          echo "查询 Release：$RELEASE_TAG"
+
+          if gh release view "$RELEASE_TAG" --json tagName,assets > release.json 2>release.err; then
+            python3 <<'PY'
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("release.json").read_text(encoding="utf-8"))
+          asset_name = __import__("os").environ["ASSET_NAME"]
+
+          assets = data.get("assets", [])
+          match = next((a for a in assets if a.get("name") == asset_name), None)
+
+          if match:
+              print(f"old_size={match.get('size', 0)}")
+              print(f"old_url={match.get('browserDownloadUrl', '')}")
+              Path("old_size.txt").write_text(str(match.get("size", 0)), encoding="utf-8")
+          else:
+              print("old_size=0")
+              Path("old_size.txt").write_text("0", encoding="utf-8")
+          PY
+          else
+            echo "Release 不存在，稍后创建。"
+            cat release.err || true
+            echo "old_size=0"
+            echo "0" > old_size.txt
+          fi
+
+          echo "old_size=$(cat old_size.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: 下载通达信日线包
+        id: download
+        run: |
+          set -euo pipefail
+
+          cd tdx_update
+
+          curl -L \
+            --fail \
+            --retry 8 \
+            --retry-delay 10 \
+            --retry-all-errors \
+            --connect-timeout 30 \
+            --speed-time 60 \
+            --speed-limit 10240 \
+            -C - \
+            -o "$ASSET_NAME" \
+            "$SOURCE_URL"
+
+          echo "下载完成："
+          du -h "$ASSET_NAME"
+
+          echo "校验 ZIP..."
+          python3 -m zipfile -t "$ASSET_NAME"
+
+          echo "计算 SHA256..."
+          sha256sum "$ASSET_NAME" | tee sha256.txt
+
+          NEW_SIZE=$(stat -c%s "$ASSET_NAME")
+          echo "new_size=$NEW_SIZE" >> "$GITHUB_OUTPUT"
+          echo "$NEW_SIZE" > new_size.txt
+
+      - name: 检查是否需要更新
+        id: should_update
+        run: |
+          set -euo pipefail
+
+          cd tdx_update
+
+          OLD_SIZE=$(cat old_size.txt)
+          NEW_SIZE=$(cat new_size.txt)
+          FORCE="${FORCE_UPDATE}"
+
+          echo "旧文件大小：$OLD_SIZE"
+          echo "新文件大小：$NEW_SIZE"
+          echo "强制更新：$FORCE"
+
+          if [ "$FORCE" = "true" ]; then
+            echo "需要更新：强制模式"
+            echo "update=true" >> "$GITHUB_OUTPUT"
+          elif [ "$OLD_SIZE" != "$NEW_SIZE" ]; then
+            echo "需要更新：文件大小发生变化"
+            echo "update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "不需要更新：文件大小没有变化"
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 检查日线数据日期
+        if: steps.should_update.outputs.update == 'true'
+        run: |
+          set -euo pipefail
+
+          cd tdx_update
+
+          echo "解压前检查最新日期..."
+          rm -rf check_data
+          mkdir -p check_data
+
+          python3 <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          zip_path = Path("hsjday.zip")
+          target = Path("check_data")
+
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  normalized = info.filename.replace("\\", "/").lstrip("./")
+                  if not normalized or normalized.endswith("/"):
+                      continue
+
+                  # 只解压 sh/sz/bj 的 day 文件，避免全部解压
+                  low = normalized.lower()
+                  if not low.endswith(".day"):
+                      continue
+
+                  parts = [p for p in normalized.split("/") if p]
+                  if len(parts) < 3:
+                      continue
+
+                  market = parts[-3].lower()
+                  if market not in {"sh", "sz", "bj"}:
+                      continue
+
+                  dest = target / normalized
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+
+                  with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                      while True:
+                          chunk = src.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          dst.write(chunk)
+          PY
+
+          python3 <<'PY'
+          import os
+          import struct
+          from pathlib import Path
+
+          root = Path("check_data")
+          files = list(root.rglob("*.day"))
+          if not files:
+              raise SystemExit("没有找到 .day 文件")
+
+          latest = ""
+          latest_file = None
+
+          for path in files:
+              try:
+                  with path.open("rb") as f:
+                      f.seek(-32, 2)
+                      data = f.read(32)
+                  if len(data) < 4:
+                      continue
+                  date_int = struct.unpack("<I", data[:4])[0]
+                  date_text = str(date_int)
+                  if len(date_text) == 8 and date_text > latest:
+                      latest = date_text
+                      latest_file = path
+              except Exception:
+                  continue
+
+          print(f"扫描 day 文件数量：{len(files)}")
+          print(f"最新日线日期：{latest}")
+          print(f"最新文件：{latest_file}")
+
+          if not latest:
+              raise SystemExit("未能从 .day 文件读取日期")
+
+          Path("latest_date.txt").write_text(latest, encoding="utf-8")
+          PY
+
+          LATEST_DATE=$(cat latest_date.txt)
+          echo "latest_date=$LATEST_DATE" >> "$GITHUB_ENV"
+
+      - name: 创建或更新 Release
+        if: steps.should_update.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          cd tdx_update
+
+          LATEST_DATE="${LATEST_DATE:-unknown}"
+          TODAY=$(TZ=Asia/Shanghai date '+%Y-%m-%d')
+          SHA256=$(awk '{print $1}' sha256.txt)
+
+          NOTES="## TDX 日线数据更新
+
+          - 更新时间：${TODAY} ${TZ}
+          - 最新日线日期：${LATEST_DATE}
+          - 文件：${ASSET_NAME}
+          - SHA256：\`${SHA256}\`
+          - 大小：$(du -h "$ASSET_NAME" | cut -f1)
+
+          该文件由自动更新 Workflow 生成。"
+
+          # 防止 notes 中的反引号被 shell 解析，写入文件后传给 gh
+          printf '%s\n' "$NOTES" > release_notes.md
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "更新已有 Release：$RELEASE_TAG"
+            gh release edit "$RELEASE_TAG" \
+              --title "TDX daily data" \
+              --notes-file release_notes.md
+          else
+            echo "创建 Release：$RELEASE_TAG"
+            gh release create "$RELEASE_TAG" \
+              --title "TDX daily data" \
+              --notes-file release_notes.md
+          fi
+
+          echo "上传资产：$ASSET_NAME"
+
+          # 覆盖同名资产
+          gh release upload "$RELEASE_TAG" "$ASSET_NAME" --clobber
+
+          echo "Release 更新完成。"
+
+      - name: 更新主监控缓存版本
+        if: steps.should_update.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # 主监控工作流缓存键需要和这里的 CACHE_VERSION 保持一致。
+          # 这里只提交一个版本标记文件，避免修改大量 Workflow 内容。
+          echo "$CACHE_VERSION" > tdx_cache_version.txt
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add tdx_cache_version.txt
+
+          if git diff --cached --quiet; then
+            echo "缓存版本标记没有变化"
+          else
+            git commit -m "更新 TDX 数据缓存版本 ${CACHE_VERSION}"
+            git push origin HEAD:main
+          fi
+
+      - name: 上传更新日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdx-update-log
+          path: |
+            tdx_update/release.json
+            tdx_update/sha256.txt
+            tdx_update/latest_date.txt
+            tdx_update/release_notes.md
+          if-no-files-found: ignore
+          retention-days: 30
