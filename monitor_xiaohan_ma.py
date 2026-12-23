@@ -156,7 +156,18 @@ LAST_UPDATE_CHECK_DATE = None
 
 
 # ===================== 基础工具 =====================
+def extract_stock_code(path: str) -> str:
+    """从多种通达信/压缩包文件名中提取 6 位股票代码。"""
+    name = os.path.basename(path).lower()
+    m = re.search(r"(\d{6})", name)
+    if m:
+        return m.group(1)
+    digits = re.sub(r"\D", "", name)
+    return digits[-6:] if len(digits) >= 6 else ""
+
+
 def is_main_board(code: str) -> bool:
+    code = str(code or "").zfill(6)
     if not MAIN_BOARD_ONLY:
         return code.startswith(("000", "001", "002", "003", "300", "301",
                                 "600", "601", "603", "605", "688"))
@@ -433,12 +444,20 @@ def build_universe(force=False):
     if os.getenv("USE_DAY_FILE_AS_UNIVERSE", "true").lower() in ("1", "true", "yes"):
         print("扫描通达信 day 文件作为股票池...", flush=True)
         code_set = set()
+        scanned = 0
+        samples = []
         for market in ("sh", "sz"):
-            pattern = os.path.join(tdx_lday_dir(market), f"{market}*.day")
-            for path in glob.glob(pattern):
-                code = os.path.basename(path)[2:8]
+            pattern = os.path.join(tdx_lday_dir(market), "*.day")
+            files = glob.glob(pattern)
+            print(f"{market} 目录扫描文件数: {len(files)}，目录={tdx_lday_dir(market)}", flush=True)
+            for path in files:
+                scanned += 1
+                if len(samples) < 10:
+                    samples.append(os.path.basename(path))
+                code = extract_stock_code(path)
                 if is_main_board(code):
                     code_set.add(code)
+        print("文件名样例:", ", ".join(samples), flush=True)
         rows = [(code, code) for code in sorted(code_set)]
         os.makedirs(os.path.dirname(UNIVERSE_FILE), exist_ok=True)
         pd.DataFrame(rows, columns=["code", "name"]).to_csv(
@@ -458,10 +477,9 @@ def build_universe(force=False):
     code_set = set()
     if TDX_DIR and os.path.isdir(TDX_DIR):
         for market in ("sh", "sz"):
-            pattern = os.path.join(tdx_lday_dir(market), f"{market}*.day")
+            pattern = os.path.join(tdx_lday_dir(market), "*.day")
             for path in glob.glob(pattern):
-                base = os.path.basename(path)
-                code = base[2:8]
+                code = extract_stock_code(path)
                 if is_main_board(code):
                     code_set.add(code)
 
@@ -1545,6 +1563,9 @@ def main():
                 path = os.path.join(
                     tdx_lday_dir(market), f"{market}{code}.day"
                 )
+                if not os.path.exists(path):
+                    candidates = glob.glob(os.path.join(tdx_lday_dir(market), f"*{code}.day"))
+                    path = candidates[0] if candidates else path
                 df = read_tdx_day(path, tail=260)
                 if df is None or not is_recent(df, 45):
                     df = fetch_online_daily(code, tail=260)
