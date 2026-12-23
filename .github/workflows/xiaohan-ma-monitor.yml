@@ -2,60 +2,64 @@ name: 小韩均线回踩监控
 
 on:
   schedule:
-    # GitHub Actions 的 cron 使用 UTC。
-    # 北京时间 = UTC + 8。
-    # 09:15 集合竞价前
+    # GitHub Actions 使用 UTC，北京时间 = UTC + 8
+    # 工作日 09:15
     - cron: "15 1 * * 1-5"
-
-    # 09:20、09:25
+    # 工作日 09:20、09:25
     - cron: "20,25 1 * * 1-5"
-
-    # 09:30-11:29，每 5 分钟
+    # 工作日 09:30-11:29，每 5 分钟
     - cron: "3,8,13,18,23,28,33,38,43,48,53,58 1-3 * * 1-5"
-
-    # 11:30
+    # 工作日 11:30
     - cron: "0 3 * * 1-5"
-
-    # 13:00-14:55，每 5 分钟
+    # 工作日 13:00-14:55，每 5 分钟
     - cron: "0,5,10,15,20,25,30,35,40,45,50,55 5-6 * * 1-5"
-
-    # 14:57
+    # 工作日 14:57、15:00、15:05、16:30
     - cron: "57 6 * * 1-5"
-
-    # 15:00
     - cron: "0 7 * * 1-5"
-
-    # 15:05，盘后核对
     - cron: "5 7 * * 1-5"
-
-    # 16:30，盘后最终扫描
     - cron: "30 8 * * 1-5"
 
   workflow_dispatch:
     inputs:
       force_test:
-        description: "测试模式：留空=全市场；匹配=只扫描测试股票；买=强制发送测试消息"
+        description: "测试模式：留空=全市场；匹配=只扫描测试股票；买=强制测试推送"
         required: false
         default: ""
         type: string
 
+      test_codes:
+        description: "匹配模式测试股票代码，多个用逗号分隔"
+        required: false
+        default: "601018,600626,600801,600519"
+        type: string
+
+      scan_once:
+        description: "是否只扫描一次后退出"
+        required: false
+        default: true
+        type: boolean
+
       tdx_tag:
-        description: "Release 中 hsjday.zip 所在的 Tag"
+        description: "GitHub Release 标签"
         required: false
         default: "tdx-data"
         type: string
 
-      scan_once:
-        description: "是否只扫描一次，不按交易时间循环"
+      tdx_asset:
+        description: "GitHub Release 中的日线 ZIP 文件名"
         required: false
-        default: "true"
-        type: choice
-        options:
-          - "true"
-          - "false"
+        default: "hsjday.zip"
+        type: string
+
+      skip_download:
+        description: "跳过日线下载，使用缓存或仓库内已有数据"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: xiaohan-ma-monitor
@@ -64,137 +68,245 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     env:
       TZ: Asia/Shanghai
-      FORCE_TEST: ${{ github.event.inputs.force_test || '' }}
-      SCAN_ONCE: ${{ github.event.inputs.scan_once || 'true' }}
-      TDX_TAG: ${{ github.event.inputs.tdx_tag || 'tdx-data' }}
-      TDX_ASSET: hsjday.zip
-      TDX_CACHE_DIR: ${{ github.workspace }}/tdx_data
-      XIAOHAN_PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL || '' }}
-      XIAOHAN_PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE || 'dingtalk' }}
+      FORCE_TEST: ${{ inputs.force_test || '' }}
+      TEST_CODES: ${{ inputs.test_codes || '601018,600626,600801,600519' }}
+      MATCH_ONCE: ${{ inputs.scan_once && '1' || '0' }}
+      SCAN_ONCE: ${{ inputs.scan_once && '1' || '0' }}
+      ALLOW_ONLINE_DAILY: "1"
+      ENABLE_FINANCIAL_FILTER: "0"
+      ENABLE_TURNOVER_FILTER: "0"
+      TDX_DIR: ${{ github.workspace }}/tdx_data
+      PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL }}
+      PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE || 'dingtalk' }}
 
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
-
-      - name: 安装依赖
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install requests pandas numpy
 
       - name: 恢复通达信日线缓存
-        id: cache-tdx
+        if: ${{ !inputs.skip_download }}
         uses: actions/cache@v4
         with:
-          path: ${{ env.TDX_CACHE_DIR }}
-          key: tdx-release-v4
+          path: ${{ github.workspace }}/tdx_data
+          key: tdx-release-v5-${{ inputs.tdx_tag }}
           restore-keys: |
+            tdx-release-v5-
+            tdx-release-v4-
             tdx-release-
 
-      - name: 检查现有日线文件
-        id: check-existing
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$TDX_CACHE_DIR"
-
-          count=$(find "$TDX_CACHE_DIR" -type f -name '*.day' 2>/dev/null | wc -l | tr -d ' ')
-          echo "existing_day_files=$count" >> "$GITHUB_OUTPUT"
-          echo "现有 .day 文件数量: $count"
-
-          if [ "$count" -gt 1000 ]; then
-            echo "has_data=true" >> "$GITHUB_OUTPUT"
-            echo "检测到已有日线数据，跳过下载。"
-          else
-            echo "has_data=false" >> "$GITHUB_OUTPUT"
-            echo "日线文件不足，准备从 GitHub Release 下载。"
-          fi
-
       - name: 从 GitHub Release 下载日线包
-        if: steps.check-existing.outputs.has_data != 'true'
+        if: ${{ !inputs.skip_download }}
+        env:
+          TDX_TAG: ${{ inputs.tdx_tag || 'tdx-data' }}
+          TDX_ASSET: ${{ inputs.tdx_asset || 'hsjday.zip' }}
         run: |
           set -euo pipefail
+
+          mkdir -p "$TDX_DIR"
+          cd "$TDX_DIR"
 
           ASSET_URL="https://github.com/${{ github.repository }}/releases/download/${TDX_TAG}/${TDX_ASSET}"
-          ZIP_PATH="$TDX_CACHE_DIR/${TDX_ASSET}"
+          ZIP_FILE="hsjday.zip"
 
           echo "下载地址: $ASSET_URL"
-          echo "Tag: $TDX_TAG"
-          echo "文件: $TDX_ASSET"
+          echo "目标目录: $TDX_DIR"
 
-          mkdir -p "$TDX_CACHE_DIR"
+          # 如果已有 ZIP，先校验完整性
+          if [ -s "$ZIP_FILE" ]; then
+            echo "发现已有 ZIP，校验完整性..."
+            if python3 -m zipfile -t "$ZIP_FILE"; then
+              echo "已有 ZIP 完整，跳过下载"
+            else
+              echo "已有 ZIP 损坏，删除后重新下载"
+              rm -f "$ZIP_FILE"
+            fi
+          fi
 
-          curl -L \
-            --fail \
-            --retry 8 \
-            --retry-delay 5 \
-            --retry-all-errors \
-            --connect-timeout 20 \
-            --max-time 1200 \
-            -C - \
-            -H "Authorization: Bearer ${{ github.token }}" \
-            -o "$ZIP_PATH" \
-            "$ASSET_URL"
+          # 下载或断点续传
+          if [ ! -s "$ZIP_FILE" ]; then
+            for i in 1 2 3 4 5; do
+              echo "第 $i 次下载..."
+
+              set +e
+              curl -L \
+                --fail \
+                --retry 5 \
+                --retry-delay 5 \
+                --retry-all-errors \
+                --connect-timeout 30 \
+                --speed-time 60 \
+                --speed-limit 10240 \
+                -C - \
+                -o "$ZIP_FILE" \
+                "$ASSET_URL"
+              CURL_RC=$?
+              set -e
+
+              if [ "$CURL_RC" -ne 0 ]; then
+                echo "curl 退出码: $CURL_RC，30 秒后重试"
+                sleep 30
+                continue
+              fi
+
+              if python3 -m zipfile -t "$ZIP_FILE"; then
+                echo "ZIP 完整性校验通过"
+                break
+              else
+                echo "ZIP 完整性校验失败，准备重试"
+                sleep 10
+              fi
+            done
+
+            python3 -m zipfile -t "$ZIP_FILE"
+          fi
 
           echo "下载完成，文件大小："
-          du -h "$ZIP_PATH"
+          du -h "$ZIP_FILE"
 
-          echo "校验 ZIP 完整性..."
-          unzip -t "$ZIP_PATH" >/tmp/unzip_test.log || {
-            echo "::error::ZIP 校验失败，可能下载不完整。"
-            tail -n 50 /tmp/unzip_test.log
-            exit 1
-          }
+          # 删除旧解压目录，避免旧数据干扰
+          rm -rf sh sz bj vipdoc
 
-          echo "解压日线文件..."
-          unzip -q -o "$ZIP_PATH" -d "$TDX_CACHE_DIR"
+          echo "使用 Python 解压，并修正 Windows 反斜杠路径..."
+          python3 <<'PY'
+          import zipfile
+          from pathlib import Path
 
-          count=$(find "$TDX_CACHE_DIR" -type f -name '*.day' | wc -l | tr -d ' ')
-          echo "解压后 .day 文件数量: $count"
+          zip_path = Path("hsjday.zip")
+          target_dir = Path(".")
 
-          if [ "$count" -lt 1000 ]; then
-            echo "::error::解压后日线文件数量异常，当前只有 $count 个。"
-            find "$TDX_CACHE_DIR" -maxdepth 3 -type d | head -50
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  # 将 Windows 的反斜杠统一转换为 Linux 正斜杠
+                  normalized = info.filename.replace("\\", "/").lstrip("./")
+
+                  if not normalized or normalized.endswith("/"):
+                      continue
+
+                  target = (target_dir / normalized).resolve()
+                  root = target_dir.resolve()
+
+                  # 防止 ZIP 路径穿越
+                  if not str(target).startswith(str(root) + "/") and target != root:
+                      raise ValueError(f"非法 ZIP 路径: {info.filename}")
+
+                  target.parent.mkdir(parents=True, exist_ok=True)
+
+                  with zf.open(info, "r") as src, open(target, "wb") as dst:
+                      while True:
+                          chunk = src.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          dst.write(chunk)
+
+          print("解压完成")
+          PY
+
+          echo "整理通达信标准目录..."
+          python3 <<'PY'
+          from pathlib import Path
+          import shutil
+
+          root = Path(".")
+
+          for market in ("sh", "sz", "bj"):
+              target = root / market / "lday"
+              target.mkdir(parents=True, exist_ok=True)
+
+              matches = [
+                  p for p in root.rglob(f"{market}/lday")
+                  if p.is_dir() and p != target
+              ]
+
+              if not matches:
+                  # 如果已经是标准目录，只统计
+                  continue
+
+              src_dir = matches[0]
+              for day_file in src_dir.glob("*.day"):
+                  dst = target / day_file.name
+                  if not dst.exists():
+                      shutil.move(str(day_file), str(dst))
+
+          PY
+
+          echo "检查解压结果："
+          DAY_COUNT=$(find . -type f -name "*.day" | wc -l)
+          echo "全部 .day 文件数量: $DAY_COUNT"
+
+          if [ "$DAY_COUNT" -le 0 ]; then
+            echo "错误：没有找到任何 .day 文件"
+            find . -maxdepth 5 -type f | head -100
             exit 1
           fi
 
-      - name: 输出日线目录结构
-        run: |
-          set -euo pipefail
-
-          echo "日线文件总数:"
-          find "$TDX_CACHE_DIR" -type f -name '*.day' | wc -l
-
-          echo "前 20 个日线文件:"
-          find "$TDX_CACHE_DIR" -type f -name '*.day' | head -20
-
-          echo "各市场目录文件数:"
           for market in sh sz bj; do
-            if [ -d "$TDX_CACHE_DIR/$market/lday" ]; then
-              echo "$market: $(find "$TDX_CACHE_DIR/$market/lday" -type f -name '*.day' | wc -l)"
-            else
-              echo "$market: 目录不存在"
-            fi
+            count=$(find "$market" -type f -name "*.day" 2>/dev/null | wc -l)
+            echo "$market/lday: $count 个 .day 文件"
           done
 
-      - name: 运行小韩均线监控
+          echo "目录结构预览："
+          find . -maxdepth 4 -type d | head -50
+
+      - name: 检查日线目录
         run: |
           set -euo pipefail
 
-          if [ -z "${XIAOHAN_PUSH_URL:-}" ]; then
-            echo "::warning::未配置 XIAOHAN_PUSH_URL/PUSH_URL，信号只会打印和写日志，不会发送钉钉。"
+          echo "TDX_DIR=$TDX_DIR"
+
+          if [ ! -d "$TDX_DIR" ]; then
+            echo "错误：日线目录不存在"
+            exit 1
           fi
 
-          python monitor_xiaohan_ma.py
+          echo "日线文件总数："
+          find "$TDX_DIR" -type f -name "*.day" | wc -l
+
+          echo "目录结构："
+          find "$TDX_DIR" -maxdepth 4 -type d | head -50
+
+          echo "最新日线文件示例："
+          find "$TDX_DIR" -type f -name "*.day" -printf '%TY-%Tm-%Td %TH:%TM:%TS %p\n' | sort -r | head -10
+
+      - name: 安装 Python 依赖
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements_xiaohan.txt ]; then
+            pip install -r requirements_xiaohan.txt
+          elif [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install requests pandas numpy
+          fi
+
+      - name: 运行小韩均线回踩监控
+        run: |
+          set -euo pipefail
+
+          echo "运行模式：FORCE_TEST=${FORCE_TEST:-<空=全市场>}"
+          echo "测试股票：${TEST_CODES}"
+          echo "MATCH_ONCE=${MATCH_ONCE}"
+          echo "SCAN_ONCE=${SCAN_ONCE}"
+          echo "TDX_DIR=${TDX_DIR}"
+          echo "PUSH_TYPE=${PUSH_TYPE}"
+
+          if [ ! -f monitor_xiaohan_ma.py ]; then
+            echo "错误：找不到 monitor_xiaohan_ma.py"
+            exit 1
+          fi
+
+          python monitor_xiaohan_ma.py 2>&1 | tee xiaohan_monitor.log
 
       - name: 上传运行日志
         if: always()
@@ -202,9 +314,10 @@ jobs:
         with:
           name: xiaohan-monitor-log
           path: |
-            *.log
-            *.txt
-            *.json
+            xiaohan_monitor.log
+            小韩MA信号记录.txt
+            小韩MA盘中候选.txt
+            seen_xiaohan_ma.json
           if-no-files-found: ignore
           retention-days: 30
 
@@ -216,11 +329,15 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -A || true
+          git add \
+            seen_xiaohan_ma.json \
+            小韩MA信号记录.txt \
+            小韩MA盘中候选.txt \
+            2>/dev/null || true
 
           if git diff --cached --quiet; then
-            echo "没有状态文件变化，跳过提交。"
+            echo "没有需要提交的状态变化"
           else
-            git commit -m "update xiaohan monitor state"
+            git commit -m "更新小韩均线监控状态"
             git push origin HEAD:main
           fi
