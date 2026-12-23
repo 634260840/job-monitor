@@ -95,13 +95,33 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: 读取 TDX 缓存版本
+        id: cache_version
+        run: |
+          set -euo pipefail
+
+          VERSION="v6"
+
+          if [ -f tdx_cache_version.txt ]; then
+            FILE_VERSION=$(tr -d '[:space:]' < tdx_cache_version.txt || true)
+            if [ -n "$FILE_VERSION" ]; then
+              VERSION="$FILE_VERSION"
+            fi
+          fi
+
+          echo "TDX_CACHE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "使用 TDX 缓存版本：$VERSION"
+
       - name: 恢复通达信日线缓存
         if: ${{ !inputs.skip_download }}
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/tdx_data
-          key: tdx-release-v5-${{ inputs.tdx_tag }}
+          key: tdx-release-${{ env.TDX_CACHE_VERSION }}-${{ inputs.tdx_tag }}
           restore-keys: |
+            tdx-release-${{ env.TDX_CACHE_VERSION }}-
+            tdx-release-v6-
             tdx-release-v5-
             tdx-release-v4-
             tdx-release-
@@ -325,6 +345,7 @@ jobs:
           echo "SCAN_ONCE=${SCAN_ONCE}"
           echo "TDX_DIR=${TDX_DIR}"
           echo "PUSH_TYPE=${PUSH_TYPE}"
+          echo "TDX_CACHE_VERSION=${TDX_CACHE_VERSION}"
 
           if [ ! -f monitor_xiaohan_ma.py ]; then
             echo "错误：找不到 monitor_xiaohan_ma.py"
