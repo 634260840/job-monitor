@@ -3,13 +3,13 @@ name: 更新通达信日线数据
 on:
   schedule:
     # GitHub Actions 使用 UTC。
-    # 北京时间 17:00 = UTC 09:00
-    - cron: "0 9 * * 1-5"
+    # 北京时间 18:30 = UTC 10:30
+    - cron: "30 10 * * 1-5"
 
   workflow_dispatch:
     inputs:
       force:
-        description: "强制更新，即使源文件大小或日期没有变化"
+        description: "强制更新，即使文件大小或日期没有变化"
         required: false
         default: false
         type: boolean
@@ -35,7 +35,7 @@ on:
       cache_version:
         description: "主监控工作流使用的缓存版本"
         required: false
-        default: "v6"
+        default: "v7"
         type: string
 
 permissions:
@@ -57,7 +57,7 @@ jobs:
       ASSET_NAME: ${{ inputs.asset_name || 'hsjday.zip' }}
       SOURCE_URL: ${{ inputs.source_url || 'https://data.tdx.com.cn/vipdoc/hsjday.zip' }}
       FORCE_UPDATE: ${{ inputs.force || false }}
-      CACHE_VERSION: ${{ inputs.cache_version || 'v6' }}
+      CACHE_VERSION: ${{ inputs.cache_version || 'v7' }}
 
     steps:
       - name: 检出仓库
@@ -82,6 +82,7 @@ jobs:
           echo "源地址：$SOURCE_URL"
           echo "Release：$RELEASE_TAG"
           echo "资产名：$ASSET_NAME"
+          echo "缓存版本：$CACHE_VERSION"
 
       - name: 获取当前 Release 资产信息
         id: release_info
@@ -97,18 +98,19 @@ jobs:
           if gh release view "$RELEASE_TAG" --json tagName,assets > release.json 2>release.err; then
             python3 <<'PY'
           import json
+          import os
           from pathlib import Path
 
           data = json.loads(Path("release.json").read_text(encoding="utf-8"))
-          asset_name = __import__("os").environ["ASSET_NAME"]
+          asset_name = os.environ["ASSET_NAME"]
 
           assets = data.get("assets", [])
           match = next((a for a in assets if a.get("name") == asset_name), None)
 
           if match:
-              print(f"old_size={match.get('size', 0)}")
-              print(f"old_url={match.get('browserDownloadUrl', '')}")
-              Path("old_size.txt").write_text(str(match.get("size", 0)), encoding="utf-8")
+              size = int(match.get("size", 0) or 0)
+              print(f"old_size={size}")
+              Path("old_size.txt").write_text(str(size), encoding="utf-8")
           else:
               print("old_size=0")
               Path("old_size.txt").write_text("0", encoding="utf-8")
@@ -116,11 +118,11 @@ jobs:
           else
             echo "Release 不存在，稍后创建。"
             cat release.err || true
-            echo "old_size=0"
             echo "0" > old_size.txt
           fi
 
-          echo "old_size=$(cat old_size.txt)" >> "$GITHUB_OUTPUT"
+          OLD_SIZE=$(cat old_size.txt)
+          echo "old_size=$OLD_SIZE" >> "$GITHUB_OUTPUT"
 
       - name: 下载通达信日线包
         id: download
@@ -201,10 +203,10 @@ jobs:
           with zipfile.ZipFile(zip_path, "r") as zf:
               for info in zf.infolist():
                   normalized = info.filename.replace("\\", "/").lstrip("./")
+
                   if not normalized or normalized.endswith("/"):
                       continue
 
-                  # 只解压 sh/sz/bj 的 day 文件，避免全部解压
                   low = normalized.lower()
                   if not low.endswith(".day"):
                       continue
@@ -229,12 +231,12 @@ jobs:
           PY
 
           python3 <<'PY'
-          import os
           import struct
           from pathlib import Path
 
           root = Path("check_data")
           files = list(root.rglob("*.day"))
+
           if not files:
               raise SystemExit("没有找到 .day 文件")
 
@@ -246,10 +248,13 @@ jobs:
                   with path.open("rb") as f:
                       f.seek(-32, 2)
                       data = f.read(32)
+
                   if len(data) < 4:
                       continue
+
                   date_int = struct.unpack("<I", data[:4])[0]
                   date_text = str(date_int)
+
                   if len(date_text) == 8 and date_text > latest:
                       latest = date_text
                       latest_file = path
@@ -281,19 +286,19 @@ jobs:
           LATEST_DATE="${LATEST_DATE:-unknown}"
           TODAY=$(TZ=Asia/Shanghai date '+%Y-%m-%d')
           SHA256=$(awk '{print $1}' sha256.txt)
+          FILE_SIZE=$(du -h "$ASSET_NAME" | cut -f1)
 
-          NOTES="## TDX 日线数据更新
+          cat > release_notes.md <<EOF
+          ## TDX 日线数据更新
 
           - 更新时间：${TODAY} ${TZ}
           - 最新日线日期：${LATEST_DATE}
           - 文件：${ASSET_NAME}
           - SHA256：\`${SHA256}\`
-          - 大小：$(du -h "$ASSET_NAME" | cut -f1)
+          - 大小：${FILE_SIZE}
 
-          该文件由自动更新 Workflow 生成。"
-
-          # 防止 notes 中的反引号被 shell 解析，写入文件后传给 gh
-          printf '%s\n' "$NOTES" > release_notes.md
+          该文件由自动更新 Workflow 生成。
+          EOF
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "更新已有 Release：$RELEASE_TAG"
@@ -308,21 +313,15 @@ jobs:
           fi
 
           echo "上传资产：$ASSET_NAME"
-
-          # 覆盖同名资产
           gh release upload "$RELEASE_TAG" "$ASSET_NAME" --clobber
 
           echo "Release 更新完成。"
 
       - name: 更新主监控缓存版本
         if: steps.should_update.outputs.update == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          # 主监控工作流缓存键需要和这里的 CACHE_VERSION 保持一致。
-          # 这里只提交一个版本标记文件，避免修改大量 Workflow 内容。
           echo "$CACHE_VERSION" > tdx_cache_version.txt
 
           git config user.name "github-actions[bot]"
