@@ -11,24 +11,24 @@ on:
         description: "是否只扫描一次后退出"
         required: false
         default: "true"
+
   # GitHub Actions 使用 UTC；北京时间 = UTC + 8。
-  # 覆盖北京时间：
-  # 09:25-11:30、13:00-15:05
-  # 避开整点/半点，降低 GitHub Actions 排队延迟影响。
+  # 覆盖北京时间 09:25-11:30、13:00-15:05。
+  # 避开整点、半点，降低 GitHub Actions 排队延迟的影响。
   schedule:
-    # 09:25 集合竞价后启动
+    # 北京时间 09:25，集合竞价结束后启动
     - cron: "25 1 * * 1-5"
 
-    # 北京时间 09:30-11:29，每 5 分钟
+    # 北京时间 09:30-11:29，每 5 分钟执行一次
     - cron: "3,8,13,18,23,28,33,38,43,48,53,58 1-3 * * 1-5"
 
-    # 北京时间 11:30，最后一次上午扫描
+    # 北京时间 11:30，上午盘最后一次扫描
     - cron: "0 3 * * 1-5"
 
-    # 北京时间 13:00-14:59，每 5 分钟
+    # 北京时间 13:00-14:59，每 5 分钟执行一次
     - cron: "3,8,13,18,23,28,33,38,43,48,53,58 5-6 * * 1-5"
 
-    # 北京时间 15:00、15:05，收盘后留两次检查
+    # 北京时间 15:00、15:05，收盘后检查
     - cron: "0,5 7 * * 1-5"
 
 jobs:
@@ -71,13 +71,18 @@ jobs:
             -o update_tmp/hsjday.zip \
             "https://data.tdx.com.cn/vipdoc/hsjday.zip"
           python - <<'PY'
-          import os, zipfile, shutil
+          import os
+          import zipfile
+          import shutil
+
           zip_path = "update_tmp/hsjday.zip"
           count = 0
+
           with zipfile.ZipFile(zip_path) as z:
               for name in z.namelist():
                   if not name.lower().endswith(".day"):
                       continue
+
                   base = os.path.basename(name).lower()
                   if base.startswith("sh"):
                       dest_dir = os.path.join("tdx_data", "sh", "lday")
@@ -85,11 +90,19 @@ jobs:
                       dest_dir = os.path.join("tdx_data", "sz", "lday")
                   else:
                       continue
+
                   os.makedirs(dest_dir, exist_ok=True)
-                  with z.open(name) as src, open(os.path.join(dest_dir, os.path.basename(name)), "wb") as dst:
+
+                  with z.open(name) as src, open(
+                      os.path.join(dest_dir, os.path.basename(name)),
+                      "wb"
+                  ) as dst:
                       shutil.copyfileobj(src, dst)
+
                   count += 1
+
           print("解压日线文件数:", count)
+
           if count == 0:
               raise SystemExit("没有解压出任何 sh/sz .day 文件")
           PY
@@ -98,8 +111,14 @@ jobs:
         run: |
           python - <<'PY'
           import glob
-          files = glob.glob("tdx_data/sh/lday/*.day") + glob.glob("tdx_data/sz/lday/*.day")
+
+          files = (
+              glob.glob("tdx_data/sh/lday/*.day")
+              + glob.glob("tdx_data/sz/lday/*.day")
+          )
+
           print("现有日线文件数:", len(files))
+
           if not files:
               raise SystemExit("tdx_data 中没有 .day 文件")
           PY
@@ -109,9 +128,12 @@ jobs:
           PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE }}
           PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL }}
           FORCE_TEST: ${{ github.event.inputs.force_test || '' }}
-          # 定时任务每次只扫描一轮后退出；同一股票当天由 seen 文件去重。
-          # 手动测试时可在 workflow_dispatch 输入 scan_once=true。
+
+          # 定时任务每次只扫描一轮后退出。
+          # 手动运行时可以通过 workflow_dispatch 输入 scan_once。
           SCAN_ONCE: ${{ github.event_name == 'schedule' && 'true' || (github.event.inputs.scan_once || 'true') }}
+
+          # 这里不强制交易时间，由 Python 内部根据当前时间判断。
           FORCE_TRADING_TIME: "false"
           ALLOW_ONLINE_DAILY: "true"
           ENABLE_FINANCIAL_FILTER: "false"
@@ -124,8 +146,10 @@ jobs:
         run: |
           git config user.name "xiaohan-bot"
           git config user.email "xiaohan-bot@local"
+
           # 只提交本任务的状态和日志，避免影响其他监控任务。
           git add seen_xiaohan_ma.json 小韩MA信号记录.txt 小韩MA盘中候选.txt 2>/dev/null || true
+
           if git diff --cached --quiet; then
             echo "No signal state changes."
           else
