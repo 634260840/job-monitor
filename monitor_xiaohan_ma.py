@@ -1550,10 +1550,21 @@ def fetch_online_daily(code, tail=260):
 
 
 def _seen_key(item):
-    """兼容旧版字符串去重记录，并统一成 代码|类型|日期。"""
-    if isinstance(item, (list, tuple)) and len(item) >= 3:
-        return "|".join(str(x) for x in item[:3])
-    return str(item)
+    """统一成 代码|日期；买入、候选等信号共享同一只股票当天的去重键。"""
+    if isinstance(item, (list, tuple)):
+        values = [str(x) for x in item]
+        if len(values) >= 3:
+            # 旧格式：代码|信号类型|日期
+            if len(values) == 3 and values[1] in {"买", "候选"}:
+                return f"{values[0]}|{values[2]}"
+            return "|".join(values)
+        if len(values) == 2:
+            return "|".join(values)
+    text = str(item)
+    parts = text.split("|")
+    if len(parts) == 3 and parts[1] in {"买", "候选"}:
+        return f"{parts[0]}|{parts[2]}"
+    return text
 
 
 def load_seen():
@@ -1572,22 +1583,23 @@ def load_seen():
 
 def save_seen():
     try:
-        # 只保留近 30 天记录，避免 JSON 无限膨胀；当天的代码+信号类型仍会去重。
+        # 只保留近 30 天记录；同一股票当天无论买入还是候选都只保留一个键。
         today = datetime.now().date()
-        kept = []
-        for key in sorted(SENT_FORMAL | SENT_CANDIDATE):
+        kept = set()
+        for raw_key in SENT_FORMAL | SENT_CANDIDATE:
+            key = _seen_key(raw_key)
             parts = key.split("|")
-            if len(parts) >= 3:
+            if len(parts) >= 2:
                 try:
-                    signal_date = datetime.strptime(parts[2], "%Y-%m-%d").date()
+                    signal_date = datetime.strptime(parts[-1], "%Y-%m-%d").date()
                     if (today - signal_date).days <= 30:
-                        kept.append(key)
+                        kept.add(key)
                 except ValueError:
-                    kept.append(key)
+                    kept.add(key)
             else:
-                kept.append(key)
+                kept.add(key)
         with open(SEEN_FILE, "w", encoding="utf-8") as f:
-            json.dump(kept, f, ensure_ascii=False, indent=2)
+            json.dump(sorted(kept), f, ensure_ascii=False, indent=2)
     except Exception as e:
         print("去重状态保存失败:", e, flush=True)
 
@@ -1618,7 +1630,8 @@ def get_quotes(universe):
 def main():
     global SENT_FORMAL, SENT_CANDIDATE
     SENT_FORMAL = load_seen()
-    SENT_CANDIDATE = set()
+    # 买入和候选共用同一去重集合；保留旧候选键，避免历史记录失效。
+    SENT_CANDIDATE = set(SENT_FORMAL)
 
     if TDX_DIR and os.path.isdir(TDX_DIR):
         ensure_local_data(force_check=True, reason="启动")
@@ -1784,55 +1797,57 @@ def main():
                 # 匹配测试中，未通过的股票也要计入本次扫描数量。
                 if FORCE_TEST == "匹配":
                     scanned += 1
-                    if sig == "买":
+                    if sig:
                         today = trigger_date or now.strftime("%Y-%m-%d")
-                        key = f"{code}|买|{today}"
+                        # 同一股票同一天，买入/候选只允许提醒一次。
+                        key = f"{code}|{today}"
                         if key not in SENT_FORMAL:
                             title, msg = signal_message(
                                 code, name, sig, trigger_date, price, detail
                             )
                             print(msg, flush=True)
-                            write_formal_log(code, name, trigger_date, price, detail)
+                            if sig == "买":
+                                write_formal_log(code, name, trigger_date, price, detail)
+                            else:
+                                write_candidate_log(code, name, trigger_date, price, detail)
                             popup_and_sound(title, msg)
                             send_dingtalk(msg)
                             SENT_FORMAL.add(key)
                             save_seen()
-                            formal_count += 1
+                            if sig == "买":
+                                formal_count += 1
+                            else:
+                                candidate_count += 1
                     continue
 
                 if not sig:
                     continue
 
                 today = trigger_date or now.strftime("%Y-%m-%d")
-                if sig == "买":
-                    key = f"{code}|买|{today}"
-                    if key not in SENT_FORMAL:
-                        title, msg = signal_message(
-                            code, name, sig, trigger_date, price, detail
-                        )
-                        print(msg, flush=True)
-                        write_formal_log(code, name, trigger_date, price, detail)
-                        if ENABLE_CLOSE_CONFIRM_ALERT or not confirm_mode:
-                            popup_and_sound(title, msg)
-                        send_dingtalk(msg)
-                        SENT_FORMAL.add(key)
-                        save_seen()
-                        formal_count += 1
+                # 买入和候选共用：代码 + 日期。任意一个信号先触发，当天不再重复推送。
+                key = f"{code}|{today}"
+                if key in SENT_FORMAL:
+                    continue
 
-                elif sig == "候选":
-                    key = f"{code}|候选|{today}"
-                    if key not in SENT_CANDIDATE:
-                        title, msg = signal_message(
-                            code, name, sig, trigger_date, price, detail
-                        )
-                        print(msg, flush=True)
-                        write_candidate_log(code, name, trigger_date, price, detail)
-                        if ENABLE_INTRADAY_CANDIDATE_ALERT:
-                            popup_and_sound(title, msg)
-                        send_dingtalk(msg)
-                        SENT_CANDIDATE.add(key)
-                        save_seen()
-                        candidate_count += 1
+                title, msg = signal_message(
+                    code, name, sig, trigger_date, price, detail
+                )
+                print(msg, flush=True)
+                if sig == "买":
+                    write_formal_log(code, name, trigger_date, price, detail)
+                    if ENABLE_CLOSE_CONFIRM_ALERT or not confirm_mode:
+                        popup_and_sound(title, msg)
+                    formal_count += 1
+                else:
+                    write_candidate_log(code, name, trigger_date, price, detail)
+                    if ENABLE_INTRADAY_CANDIDATE_ALERT:
+                        popup_and_sound(title, msg)
+                    candidate_count += 1
+
+                send_dingtalk(msg)
+                SENT_FORMAL.add(key)
+                SENT_CANDIDATE.add(key)
+                save_seen()
 
                 scanned += 1
                 if scanned % 300 == 0:
