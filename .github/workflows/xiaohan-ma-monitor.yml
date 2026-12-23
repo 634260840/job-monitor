@@ -12,7 +12,6 @@ on:
         required: false
         default: "true"
   schedule:
-    # 每 10 分钟运行一次；GitHub 的定时任务可能有延迟。
     - cron: "*/10 * * * *"
 
 jobs:
@@ -20,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +34,37 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pandas numpy requests
 
+      - name: Download and extract TDX daily data
+        run: |
+          mkdir -p update_tmp tdx_data
+          curl -L --fail --retry 3 --connect-timeout 20 \
+            -A "Mozilla/5.0" \
+            -o update_tmp/hsjday.zip \
+            "https://data.tdx.com.cn/vipdoc/hsjday.zip"
+          python - <<'PY'
+          import os, zipfile, shutil
+          zip_path = "update_tmp/hsjday.zip"
+          count = 0
+          with zipfile.ZipFile(zip_path) as z:
+              for name in z.namelist():
+                  if not name.lower().endswith(".day"):
+                      continue
+                  base = os.path.basename(name).lower()
+                  if base.startswith("sh"):
+                      dest_dir = os.path.join("tdx_data", "sh", "lday")
+                  elif base.startswith("sz"):
+                      dest_dir = os.path.join("tdx_data", "sz", "lday")
+                  else:
+                      continue
+                  os.makedirs(dest_dir, exist_ok=True)
+                  with z.open(name) as src, open(os.path.join(dest_dir, os.path.basename(name)), "wb") as dst:
+                      shutil.copyfileobj(src, dst)
+                  count += 1
+          print("解压日线文件数:", count)
+          if count == 0:
+              raise SystemExit("没有解压出任何 sh/sz .day 文件")
+          PY
+
       - name: Run XiaoHan MA monitor
         env:
           PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE }}
@@ -45,9 +75,11 @@ jobs:
           ALLOW_ONLINE_DAILY: "true"
           ENABLE_FINANCIAL_FILTER: "false"
           ENABLE_TURNOVER_FILTER: "false"
+          TDX_DIR: ${{ github.workspace }}/tdx_data
         run: python monitor_xiaohan_ma.py
 
       - name: Save seen ids
+        if: always()
         run: |
           git config user.name "xiaohan-bot"
           git config user.email "xiaohan-bot@local"
