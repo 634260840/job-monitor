@@ -80,17 +80,17 @@ TEST_CODES = [
         "TEST_CODES", "601018,600626,600801,600519"
     ).split(",") if x.strip()
 ]
+# 云端默认单次扫描；本地默认常驻等待交易时段。
+SCAN_ONCE = os.getenv("SCAN_ONCE", "true" if not IS_WINDOWS else "false").lower() in ("1", "true", "yes")
 # True：屏蔽交易时段、午间休市和收盘时间限制，立即扫描。
-# GitHub Actions 建议保持 False，由定时任务控制是否运行。
+# GitHub Actions 单次运行时直接跳过交易时段等待。
 FORCE_TRADING_TIME = os.getenv("FORCE_TRADING_TIME", "false").lower() in ("1", "true", "yes")
-# GitHub Actions 单次运行时，由工作流调度决定是否执行；即使非交易时段也直接扫描历史日线。
 if SCAN_ONCE:
     FORCE_TRADING_TIME = True
 # 测试时使用腾讯实时行情补全当天盘中K线；若实时接口失败，自动回退本地日线
 USE_LOCAL_DATA_IN_TEST = os.getenv("USE_LOCAL_DATA_IN_TEST", "false").lower() in ("1", "true", "yes")
 # 云端没有通达信本地文件时，是否允许在线日线兜底。
 ALLOW_ONLINE_DAILY = os.getenv("ALLOW_ONLINE_DAILY", "true").lower() in ("1", "true", "yes")
-SCAN_ONCE = os.getenv("SCAN_ONCE", "true" if not IS_WINDOWS else "false").lower() in ("1", "true", "yes")
 # 云端仓库没有本地财务/流通缓存时，默认跳过这两项过滤，避免接口异常导致全市场无结果。
 ENABLE_FINANCIAL_FILTER = os.getenv(
     "ENABLE_FINANCIAL_FILTER",
