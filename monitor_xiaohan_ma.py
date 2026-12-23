@@ -83,6 +83,9 @@ TEST_CODES = [
 # True：屏蔽交易时段、午间休市和收盘时间限制，立即扫描。
 # GitHub Actions 建议保持 False，由定时任务控制是否运行。
 FORCE_TRADING_TIME = os.getenv("FORCE_TRADING_TIME", "false").lower() in ("1", "true", "yes")
+# GitHub Actions 单次运行时，由工作流调度决定是否执行；即使非交易时段也直接扫描历史日线。
+if SCAN_ONCE:
+    FORCE_TRADING_TIME = True
 # 测试时使用腾讯实时行情补全当天盘中K线；若实时接口失败，自动回退本地日线
 USE_LOCAL_DATA_IN_TEST = os.getenv("USE_LOCAL_DATA_IN_TEST", "false").lower() in ("1", "true", "yes")
 # 云端没有通达信本地文件时，是否允许在线日线兜底。
