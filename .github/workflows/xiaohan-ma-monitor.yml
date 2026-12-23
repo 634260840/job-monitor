@@ -39,6 +39,12 @@ on:
         default: true
         type: boolean
 
+      scan_date:
+        description: "指定信号日 YYYY-MM-DD；留空使用最新交易日"
+        required: false
+        default: ""
+        type: string
+
       tdx_tag:
         description: "GitHub Release 标签"
         required: false
@@ -72,16 +78,34 @@ jobs:
 
     env:
       TZ: Asia/Shanghai
+
+      # 新版脚本兼容原工作流参数。
       FORCE_TEST: ${{ inputs.force_test || '' }}
       TEST_CODES: ${{ inputs.test_codes || '601018,600626,600801,600519' }}
       MATCH_ONCE: ${{ inputs.scan_once && '1' || '0' }}
       SCAN_ONCE: ${{ inputs.scan_once && '1' || '0' }}
+      SCAN_DATE: ${{ inputs.scan_date || '' }}
+
+      # 原工作流关闭财务/换手率过滤；如需严格按通达信执行，改为 true。
+      ENABLE_FINANCIAL: "false"
+      REQUIRE_FINANCIAL: "false"
+      ENABLE_TURNOVER: "false"
+      REQUIRE_TURNOVER: "false"
+
+      USE_LOCAL_DAY: "true"
+      USE_ONLINE_DAILY: "true"
       ALLOW_ONLINE_DAILY: "1"
-      ENABLE_FINANCIAL_FILTER: "0"
-      ENABLE_TURNOVER_FILTER: "0"
+      ADJUST: "none"
+
       TDX_DIR: ${{ github.workspace }}/tdx_data
+      CACHE_DIR: ${{ github.workspace }}/cache
+      SIGNAL_CSV: ${{ github.workspace }}/小韩MA信号记录.csv
+      DIAG_CSV: ${{ github.workspace }}/小韩MA诊断明细.csv
+      SEEN_FILE: ${{ github.workspace }}/seen_xiaohan_ma.json
+
       PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL }}
       PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE || 'dingtalk' }}
+      STRATEGY_TAG: "小韩MA公式"
 
     steps:
       - name: 检出仓库
@@ -143,7 +167,6 @@ jobs:
           echo "下载地址: $ASSET_URL"
           echo "目标目录: $TDX_DIR"
 
-          # 如果已有 ZIP，先校验完整性
           if [ -s "$ZIP_FILE" ]; then
             echo "发现已有 ZIP，校验完整性..."
             if python3 -m zipfile -t "$ZIP_FILE"; then
@@ -154,7 +177,6 @@ jobs:
             fi
           fi
 
-          # 下载或断点续传
           if [ ! -s "$ZIP_FILE" ]; then
             for i in 1 2 3 4 5; do
               echo "第 $i 次下载..."
@@ -195,7 +217,6 @@ jobs:
           echo "下载完成，文件大小："
           du -h "$ZIP_FILE"
 
-          # 删除旧解压目录，避免旧数据干扰
           rm -rf sh sz bj vipdoc
 
           echo "使用 Python 解压，并修正 Windows 反斜杠路径..."
@@ -208,7 +229,6 @@ jobs:
 
           with zipfile.ZipFile(zip_path, "r") as zf:
               for info in zf.infolist():
-                  # 将 Windows 的反斜杠统一转换为 Linux 正斜杠
                   normalized = info.filename.replace("\\", "/").lstrip("./")
 
                   if not normalized or normalized.endswith("/"):
@@ -217,7 +237,6 @@ jobs:
                   target = (target_dir / normalized).resolve()
                   root = target_dir.resolve()
 
-                  # 防止 ZIP 路径穿越
                   if target != root and not str(target).startswith(str(root) + "/"):
                       raise ValueError(f"非法 ZIP 路径: {info.filename}")
 
@@ -343,6 +362,7 @@ jobs:
           echo "测试股票：${TEST_CODES}"
           echo "MATCH_ONCE=${MATCH_ONCE}"
           echo "SCAN_ONCE=${SCAN_ONCE}"
+          echo "SCAN_DATE=${SCAN_DATE:-<自动>}"
           echo "TDX_DIR=${TDX_DIR}"
           echo "PUSH_TYPE=${PUSH_TYPE}"
           echo "TDX_CACHE_VERSION=${TDX_CACHE_VERSION}"
@@ -352,6 +372,8 @@ jobs:
             exit 1
           fi
 
+          # 新版脚本当前为收盘后单轮扫描；SCAN_ONCE 用于兼容旧工作流参数。
+          # 盘中多轮由 GitHub Actions 定时触发，每次运行独立执行。
           python monitor_xiaohan_ma.py 2>&1 | tee xiaohan_monitor.log
 
       - name: 上传运行日志
@@ -361,8 +383,8 @@ jobs:
           name: xiaohan-monitor-log
           path: |
             xiaohan_monitor.log
-            小韩MA信号记录.txt
-            小韩MA盘中候选.txt
+            小韩MA信号记录.csv
+            小韩MA诊断明细.csv
             seen_xiaohan_ma.json
           if-no-files-found: ignore
           retention-days: 30
@@ -377,8 +399,8 @@ jobs:
 
           git add \
             seen_xiaohan_ma.json \
-            小韩MA信号记录.txt \
-            小韩MA盘中候选.txt \
+            小韩MA信号记录.csv \
+            小韩MA诊断明细.csv \
             2>/dev/null || true
 
           if git diff --cached --quiet; then
