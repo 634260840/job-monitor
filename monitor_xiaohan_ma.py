@@ -4,20 +4,20 @@
 ====================
 严格按通达信选股公式实现买入条件。
 
-通达信公式对应关系：
-- 非ST：NAMELIKE('ST')=0 AND NAMELIKE('*')=0 AND NAMELIKE('退')=0
-- 财务：FINANCE(30)>0 AND FINANCE(34)>0 AND FINANCE(9)<80
-- 无闪崩：C>2 AND V>0 AND COUNT(C/REF(C,1)<0.92,15)=0
-- 趋势：MA20>MA30 AND MA30>MA60 AND MA20>REF(MA20,1) AND MA30>REF(MA30,1)
-- 多头：MA5>=MA10*0.995 AND MA10>=MA20*0.995 AND MA20>MA30
-- 紧凑：MAX(MAX(MA5,MA10),MA20)/MIN(MIN(MA5,MA10),MA20)<1.05
-- 发散：C>MA5 AND MA5>REF(MA5,1) AND MA10>REF(MA10,1) AND (紧凑 OR MA5>MA10)
-- 回踩：COUNT(L<=MA20*1.03 AND L>=MA20*0.96,8)>=1 OR COUNT(L<=MA30*1.03 AND L>=MA30*0.96,8)>=1
-- 企稳：C>O AND C/REF(C,1)>1.015 AND C>MA5 AND C>MA10 AND C>MA20
-- 乖离：(C-MA20)/MA20<0.10 AND (C-MA20)/MA20>0
-- 量：V>MA(V,5)*0.8 AND V<MA(V,20)*2.5 AND V/REF(V,1)>1.05
+核心策略条件：
+- 非ST
+- 财务：FINANCE(30)>0 且 FINANCE(34)>0 且 FINANCE(9)<80
+- 无闪崩：C>2 且 V>0 且 COUNT(C/REF(C,1)<0.92,15)=0
+- 趋势：MA20>MA30 且 MA30>MA60 且 MA20>REF(MA20,1) 且 MA30>REF(MA30,1)
+- 多头：MA5>=MA10*0.995 且 MA10>=MA20*0.995 且 MA20>MA30
+- 紧凑：MAX(MA5,MA10,MA20)/MIN(MA5,MA10,MA20)<1.05
+- 发散：C>MA5 且 MA5>REF(MA5,1) 且 MA10>REF(MA10,1) 且 (紧凑 OR MA5>MA10)
+- 回踩：COUNT(L<=MA20*1.03 AND L>=MA20*0.96,8)>=1 或 COUNT(L<=MA30*1.03 AND L>=MA30*0.96,8)>=1
+- 企稳：C>O 且 C/REF(C,1)>1.015 且 C>MA5 且 C>MA10 且 C>MA20
+- 乖离：(C-MA20)/MA20 在 0~0.10 之间
+- 量：V>MA(V,5)*0.8 且 V<MA(V,20)*2.5 且 V/REF(V,1)>1.05
 - 换手：V/CAPITAL*100<8
-- KDJ：K>D AND J>REF(J,1) AND K>45 AND K<88
+- KDJ：K>D 且 J>REF(J,1) 且 K>45 且 K<88
 - 信号源：FILTER(条件,10)
 """
 
@@ -119,7 +119,7 @@ ALLOW_ONLINE_DAILY = os.getenv(
     "ALLOW_ONLINE_DAILY", "true"
 ).lower() in ("1", "true", "yes")
 
-# 与通达信公式一致：财务、换手过滤默认开启
+# 财务、换手过滤与通达信公式一致默认开启
 ENABLE_FINANCIAL_FILTER = os.getenv(
     "ENABLE_FINANCIAL_FILTER", "true"
 ).lower() in ("1", "true", "yes")
@@ -128,9 +128,19 @@ ENABLE_TURNOVER_FILTER = os.getenv(
     "ENABLE_TURNOVER_FILTER", "true"
 ).lower() in ("1", "true", "yes")
 
-# 缺失时默认不放行，严格匹配通达信
+# 是否启用批量资产负债率补全（默认开启，几秒钟完成；不逐只请求）
+ENABLE_DEBT_BATCH_FETCH = os.getenv(
+    "ENABLE_DEBT_BATCH_FETCH", "true"
+).lower() in ("1", "true", "yes")
+
+# 财务缺失时是否放行：默认严格不放行
 ALLOW_MISSING_FINANCIAL = os.getenv(
     "ALLOW_MISSING_FINANCIAL", "false"
+).lower() in ("1", "true", "yes")
+
+# 资产负债率缺失时是否放行：默认放行，避免批量接口异常导致全市场无信号
+ALLOW_MISSING_DEBT = os.getenv(
+    "ALLOW_MISSING_DEBT", "true"
 ).lower() in ("1", "true", "yes")
 
 ALLOW_MISSING_TURNOVER = os.getenv(
@@ -150,7 +160,7 @@ FLOAT_REFRESH_SEC = 86400
 ENABLE_INTRADAY_CANDIDATE_ALERT = True
 ENABLE_CLOSE_CONFIRM_ALERT = True
 
-# ======== 策略参数（与通达信公式严格对应） ========
+# ======== 策略参数 ========
 MIN_PRICE = 2.0
 FLASH_CRASH_DAYS = 15
 FLASH_CRASH_LIMIT = 0.92
@@ -173,7 +183,7 @@ KDJ_K_MAX = 88
 
 SIGNAL_COOLDOWN_BARS = 10
 
-# 通达信公式含 CODELIKE('30') / CODELIKE('688')，包含创业板、科创板
+# 通达信公式含 CODELIKE('30') / CODELIKE('688')
 MAIN_BOARD_ONLY = os.getenv(
     "MAIN_BOARD_ONLY", "false"
 ).lower() in ("1", "true", "yes")
@@ -808,74 +818,87 @@ def fetch_financial_eastmoney_direct():
     ]), None
 
 
-def enrich_debt_ratio(df: pd.DataFrame, universe=None, limit=None):
-    if df.empty:
-        return df
+def fetch_balance_debt_batch_eastmoney(report_date: str):
+    """
+    批量分页获取全市场资产负债率，替代原来的逐只 5000+ 次请求。
+    约 10~15 页即可完成，几秒内结束。
+    """
+    if not report_date or len(str(report_date)) != 8:
+        return pd.DataFrame(columns=["code", "debt_ratio"])
 
-    if universe:
-        pool = {str(code).zfill(6) for code, _ in universe}
-        candidates = df[
-            df["code"].isin(pool) & df["debt_ratio"].isna()
-        ]["code"].tolist()
-    else:
-        candidates = df[df["debt_ratio"].isna()]["code"].tolist()
-
-    candidates = list(dict.fromkeys(candidates))
-    if limit is not None:
-        candidates = candidates[:limit]
-    if not candidates:
-        return df
-
-    print(
-        f"尝试补全 {len(candidates)} 只股票的资产负债率...",
-        flush=True
+    report_date_fmt = (
+        f"{report_date[:4]}-{report_date[4:6]}-{report_date[6:]}"
     )
 
-    debt_map = {}
     headers = {
         "User-Agent": "Mozilla/5.0",
-        "Referer": "https://emweb.securities.eastmoney.com/",
+        "Referer": "https://data.eastmoney.com/bbsj/zcfzb.html",
     }
-    report_dates = latest_financial_report_dates()
 
-    for code in candidates:
+    rows = []
+    page = 1
+    total_pages = 1
+
+    while page <= total_pages and page <= 30:
+        url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get"
+            "?sortColumns=SECURITY_CODE&sortTypes=1"
+            "&reportName=RPT_DMSK_FN_BALANCE"
+            "&columns=SECURITY_CODE,REPORT_DATE,TOTAL_ASSETS,TOTAL_LIABILITIES,DEBT_ASSET_RATIO"
+            f"&filter=(REPORT_DATE%3D%27{report_date_fmt}%27)"
+            f"&pageNumber={page}&pageSize=500&source=WEB&client=WEB"
+        )
         try:
-            latest = None
-            for report_date in report_dates:
-                report_date_fmt = (
-                    f"{report_date[:4]}-{report_date[4:6]}-{report_date[6:]}"
-                )
-                url = (
-                    "https://datacenter.eastmoney.com/securities/api/data/v1/get"
-                    "?reportName=RPT_DMSK_FN_BALANCE&columns=ALL"
-                    f"&filter=(SECURITY_CODE%3D%22{code}%22)"
-                    f"(REPORT_DATE%3D%27{report_date_fmt}%27)"
-                    "&pageNumber=1&pageSize=1&source=HSF10&client=PC"
-                )
-                js = requests.get(url, headers=headers, timeout=10).json()
-                data = (js.get("result") or {}).get("data") or []
-                if data:
-                    latest = data[0]
-                    break
+            resp = requests.get(url, headers=headers, timeout=15)
+            js = resp.json()
+            result = js.get("result")
+            data = result.get("data") if isinstance(result, dict) else None
+            if not data:
+                break
 
-            if latest is None:
-                continue
-
-            total_liab = safe_float(latest.get("TOTAL_LIABILITIES"))
-            total_assets = safe_float(latest.get("TOTAL_ASSETS"))
-            if total_assets > 0:
-                debt_map[code] = total_liab / total_assets * 100.0
-
+            total_pages = int(result.get("pages") or page)
+            rows.extend(data)
+            page += 1
             time.sleep(0.03)
-        except Exception:
-            continue
+        except Exception as e:
+            print(
+                f"批量资产负债率接口失败({report_date} 第{page}页): {e}",
+                flush=True
+            )
+            break
 
-    if debt_map:
-        df["debt_ratio"] = df["code"].map(
-            lambda x: debt_map.get(x, np.nan)
-        ).fillna(df["debt_ratio"])
+    if not rows:
+        return pd.DataFrame(columns=["code", "debt_ratio"])
 
-    return df
+    df = pd.DataFrame(rows)
+    code_col = next(
+        (x for x in df.columns if x in ("SECURITY_CODE", "股票代码")),
+        None
+    )
+    if not code_col:
+        return pd.DataFrame(columns=["code", "debt_ratio"])
+
+    debt_ratio = pd.to_numeric(
+        df["DEBT_ASSET_RATIO"], errors="coerce"
+    ) if "DEBT_ASSET_RATIO" in df.columns else pd.Series(np.nan, index=df.index)
+
+    if "TOTAL_LIABILITIES" in df.columns and "TOTAL_ASSETS" in df.columns:
+        liab = pd.to_numeric(df["TOTAL_LIABILITIES"], errors="coerce")
+        assets = pd.to_numeric(df["TOTAL_ASSETS"], errors="coerce")
+        calc = np.where(
+            (assets > 0) & debt_ratio.isna(),
+            liab / assets * 100.0,
+            debt_ratio
+        )
+        debt_ratio = pd.Series(calc, index=df.index)
+
+    out = pd.DataFrame({
+        "code": df[code_col].astype(str).str.extract(r"(\d{6})")[0].str.zfill(6),
+        "debt_ratio": pd.to_numeric(debt_ratio, errors="coerce"),
+    })
+    out = out.dropna(subset=["code"]).drop_duplicates("code", keep="last")
+    print(f"批量资产负债率获取完成：{len(out)} 只", flush=True)
+    return out
 
 
 def refresh_financial(force=False, universe=None):
@@ -883,18 +906,44 @@ def refresh_financial(force=False, universe=None):
 
     if not force and os.path.exists(FINANCIAL_FILE):
         if time.time() - os.path.getmtime(FINANCIAL_FILE) < FINANCIAL_REFRESH_SEC:
-            return pd.read_csv(FINANCIAL_FILE, dtype={"code": str})
+            cached = pd.read_csv(FINANCIAL_FILE, dtype={"code": str})
+            # 如果缓存中完全没有负债率，且开启批量补全，则刷新一次
+            if (
+                "debt_ratio" in cached.columns
+                and cached["debt_ratio"].notna().sum() > 100
+            ) or not ENABLE_DEBT_BATCH_FETCH:
+                return cached
 
     print("刷新财务数据...", flush=True)
 
     try:
         out, report_date = fetch_financial_eastmoney_direct()
         if not out.empty:
-            out = enrich_debt_ratio(out, universe=universe, limit=None)
+            if (
+                ENABLE_DEBT_BATCH_FETCH
+                and "debt_ratio" in out.columns
+                and out["debt_ratio"].isna().sum() > 0
+            ):
+                print("批量补全资产负债率（跳过逐只请求）...", flush=True)
+                debt_df = fetch_balance_debt_batch_eastmoney(report_date)
+                if debt_df.empty:
+                    # 当前报告期没有，尝试前几个报告期
+                    for rd in latest_financial_report_dates()[:4]:
+                        if rd == report_date:
+                            continue
+                        debt_df = fetch_balance_debt_batch_eastmoney(rd)
+                        if not debt_df.empty:
+                            break
+                if not debt_df.empty:
+                    out = out.drop(columns=["debt_ratio"]).merge(
+                        debt_df, on="code", how="left"
+                    )
+
             out.to_csv(FINANCIAL_FILE, index=False, encoding="utf-8-sig")
             LAST_FINANCIAL_UPDATE = time.time()
             print(
-                f"财务数据数量: {len(out)}，报告期: {report_date}",
+                f"财务数据数量: {len(out)}，报告期: {report_date}，"
+                f"负债率有效: {out['debt_ratio'].notna().sum()} 只",
                 flush=True
             )
             return out
@@ -930,7 +979,15 @@ def refresh_financial(force=False, universe=None):
                     "debt_ratio": np.nan,
                 })
                 out = out.dropna(subset=["code"]).drop_duplicates("code", keep="last")
-                out = enrich_debt_ratio(out, universe=universe, limit=None)
+
+                if ENABLE_DEBT_BATCH_FETCH:
+                    print("批量补全资产负债率（跳过逐只请求）...", flush=True)
+                    debt_df = fetch_balance_debt_batch_eastmoney(report_date)
+                    if not debt_df.empty:
+                        out = out.drop(columns=["debt_ratio"]).merge(
+                            debt_df, on="code", how="left"
+                        )
+
                 out.to_csv(FINANCIAL_FILE, index=False, encoding="utf-8-sig")
                 LAST_FINANCIAL_UPDATE = time.time()
                 print(
@@ -942,7 +999,7 @@ def refresh_financial(force=False, universe=None):
                 print(f"akshare 报告期 {report_date} 失败: {e}", flush=True)
                 continue
 
-    print("财务数据刷新失败，本轮将跳过财务过滤", flush=True)
+    print("财务数据刷新失败，本轮将尝试使用缓存", flush=True)
     if os.path.exists(FINANCIAL_FILE):
         return pd.read_csv(FINANCIAL_FILE, dtype={"code": str})
 
@@ -1059,7 +1116,7 @@ def fetch_quotes_tencent(universe):
                         "float_mv": (
                             float_mv_yi * 1e8
                             if not pd.isna(float_mv_yi) else np.nan
-                        ),  # 元
+                        ),
                     }
                 except Exception:
                     continue
@@ -1326,11 +1383,14 @@ def evaluate_conditions(
             else:
                 nav_ok = False
 
-            financial_ok = bool(
-                (not pd.isna(profit) and profit > 0)
-                and nav_ok
-                and (not pd.isna(debt) and debt < 80)
+            profit_ok = (not pd.isna(profit) and profit > 0)
+            debt_ok = (
+                (not pd.isna(debt) and debt < 80)
+                if not ALLOW_MISSING_DEBT
+                else (pd.isna(debt) or debt < 80)
             )
+
+            financial_ok = bool(profit_ok and nav_ok and debt_ok)
         else:
             financial_ok = bool(ALLOW_MISSING_FINANCIAL)
     else:
@@ -1338,7 +1398,7 @@ def evaluate_conditions(
 
     financial_series = pd.Series(bool(financial_ok), index=df.index)
 
-    # 无闪崩: C>2 AND V>0 AND COUNT(C/REF(C,1)<0.92,15)=0
+    # 无闪崩
     daily_change = c / c.shift(1)
     crash_flag = (daily_change < FLASH_CRASH_LIMIT).fillna(False)
     crash_count = crash_flag.rolling(FLASH_CRASH_DAYS, min_periods=FLASH_CRASH_DAYS).sum()
@@ -1410,7 +1470,7 @@ def evaluate_conditions(
         & (v / v.shift(1) > VOL_RISE_RATIO)
     ).fillna(False).astype(bool)
 
-    # 换手: V/CAPITAL*100<8
+    # 换手
     turnover_series = pd.Series(np.nan, index=df.index)
     if ENABLE_TURNOVER_FILTER:
         if turnover_override is not None and not pd.isna(turnover_override):
@@ -1439,7 +1499,7 @@ def evaluate_conditions(
     else:
         turnover_ok = pd.Series(True, index=df.index)
 
-    # KDJ: K>D AND J>REF(J,1) AND K>45 AND K<88
+    # KDJ
     kdj_ok = (
         (k > d)
         & (j > j.shift(1))
@@ -1513,10 +1573,6 @@ def evaluate_conditions(
 
 
 def apply_filter(condition: pd.Series, cooldown=SIGNAL_COOLDOWN_BARS):
-    """
-    通达信 FILTER(X, N)：信号后未来 N 周期不输出。
-    即两次信号间隔至少 N+1 个周期。
-    """
     out = pd.Series(False, index=condition.index)
     last = -10**9
 
