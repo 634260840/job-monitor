@@ -414,11 +414,92 @@ def is_recent(df: pd.DataFrame, max_age_days=45):
 
 
 # ===================== 股票列表 =====================
-def load_name_map():
+def _normalize_code(value):
+    return re.sub(r"\D", "", str(value))[-6:].zfill(6)
+
+
+def _name_from_eastmoney():
+    """通过东方财富快照获取主板股票名称，失败时返回空字典。"""
+    out = {}
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://quote.eastmoney.com/center/gridlist.html",
+        }
+        # m:0 t:6 为深市主板；m:1 t:2 为沪市主板。
+        for market, board in ((0, 6), (1, 2)):
+            for page in range(1, 20):
+                url = (
+                    "https://push2.eastmoney.com/api/qt/clist/get"
+                    f"?pn={page}&pz=1000&po=1&np=1&fltt=2&invt=2"
+                    f"&fid=f12&fs=m:{market}+t:{board}"
+                    "&fields=f12,f14"
+                )
+                data = requests.get(url, timeout=15, headers=headers).json()
+                items = ((data or {}).get("data") or {}).get("diff") or []
+                if not items:
+                    break
+                for item in items:
+                    code = _normalize_code(item.get("f12"))
+                    name = str(item.get("f14") or "").strip()
+                    if code and name and name != code:
+                        out[code] = name
+                if len(items) < 1000:
+                    break
+        return out
+    except Exception as e:
+        print("东方财富名称获取失败:", e, flush=True)
+        return {}
+
+
+def _name_from_tencent(universe):
+    """按当前股票池批量获取名称；不依赖全市场列表接口。"""
+    out = {}
+    symbols = []
+    for code, _ in universe:
+        prefix = "sh" if code.startswith(("6", "9")) else "sz"
+        symbols.append(prefix + code)
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}
+    for i in range(0, len(symbols), 80):
+        chunk = symbols[i:i + 80]
+        url = "https://qt.gtimg.cn/q=" + ",".join(chunk)
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            resp.encoding = "gbk"
+            for block in resp.text.split(";"):
+                m = re.search(r'v_([a-z]{2}\d{6})="([^"]*)"', block)
+                if not m:
+                    continue
+                symbol, payload = m.groups()
+                parts = payload.split("~")
+                if len(parts) > 1:
+                    code = _normalize_code(symbol)
+                    name = parts[1].strip()
+                    if name and name != code:
+                        out[code] = name
+        except Exception:
+            continue
+        time.sleep(0.03)
+    return out
+
+
+def load_name_map(universe=None):
+    # 东方财富全市场快照优先；失败时按当前股票池走腾讯批量行情。
+    name_map = _name_from_eastmoney()
+    if name_map:
+        print(f"股票名称获取成功: {len(name_map)} 只", flush=True)
+        return name_map
+
+    if universe:
+        name_map = _name_from_tencent(universe)
+        if name_map:
+            print(f"腾讯名称获取成功: {len(name_map)} 只", flush=True)
+            return name_map
+
     if ak is None:
         return {}
     try:
-        df = ak.stock_zh_a_spot()
+        df = ak.stock_zh_a_spot_em()
         if df is None or df.empty:
             return {}
         code_col = name_col = None
@@ -432,9 +513,10 @@ def load_name_map():
             return {}
         out = {}
         for _, r in df.iterrows():
-            code = re.sub(r"\D", "", str(r[code_col]))[-6:].zfill(6)
-            name = str(r[name_col])
-            out[code] = name
+            code = _normalize_code(r[code_col])
+            name = str(r[name_col]).strip()
+            if name and name != code:
+                out[code] = name
         return out
     except Exception as e:
         print("拉取名称失败:", e, flush=True)
@@ -461,13 +543,24 @@ def build_universe(force=False):
                 if is_main_board(code):
                     code_set.add(code)
         print("文件名样例:", ", ".join(samples), flush=True)
-        rows = [(code, code) for code in sorted(code_set)]
+        print("尝试拉取股票名称...", flush=True)
+        preliminary = [(code, code) for code in sorted(code_set)]
+        name_map = load_name_map(preliminary)
+        rows = []
+        for code in sorted(code_set):
+            name = name_map.get(code, code)
+            # 名称接口失败时保留代码；拿到名称后仍过滤 ST。
+            if name and is_st(name):
+                continue
+            rows.append((code, name))
         os.makedirs(os.path.dirname(UNIVERSE_FILE), exist_ok=True)
         pd.DataFrame(rows, columns=["code", "name"]).to_csv(
             UNIVERSE_FILE, index=False, encoding="utf-8-sig"
         )
         LAST_UNIVERSE_UPDATE = time.time()
         print("day 文件股票数:", len(rows), flush=True)
+        if name_map:
+            print(f"已匹配名称: {sum(name != code for code, name in rows)} 只", flush=True)
         return rows
 
     if not force and os.path.exists(UNIVERSE_FILE):
@@ -809,6 +902,7 @@ def fetch_quotes_tencent(universe):
                     if price <= 0:
                         continue
                     out[code] = {
+                        "name": parts[1].strip(),
                         "price": price,
                         "open": float(parts[5]) or price,
                         "high": float(parts[33]) or price,
@@ -852,6 +946,7 @@ def fetch_quotes_sina(universe):
                     if price <= 0:
                         continue
                     out[code] = {
+                        "name": parts[0].strip(),
                         "price": price,
                         "open": float(parts[1]) or price,
                         "high": float(parts[4]) or price,
@@ -878,7 +973,7 @@ def fetch_quotes_eastmoney(universe):
                 "https://push2.eastmoney.com/api/qt/clist/get"
                 f"?pn={page}&pz=500&po=1&np=1&fltt=2&invt=2&fid=f3"
                 "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
-                "&fields=f12,f2,f17,f15,f16,f5,f8,f21"
+                "&fields=f12,f14,f2,f17,f15,f16,f5,f8,f21"
             )
             js = requests.get(url, headers=headers, timeout=10).json()
             data = js.get("data") or {}
@@ -896,6 +991,7 @@ def fetch_quotes_eastmoney(universe):
                     if price <= 0:
                         continue
                     out[code] = {
+                        "name": str(item.get("f14") or "").strip(),
                         "price": price,
                         "open": float(item.get("f17") or price),
                         "high": float(item.get("f15") or price),
@@ -1310,8 +1406,12 @@ def signal_message(code, name, sig, trigger_date, price, detail):
         title = f"【{STRATEGY_TAG}】买入信号"
         emoji = "🔴"
 
+    display_name = str(name or "").strip()
+    if not display_name or display_name == code:
+        display_name = "未知名称"
+
     lines = [
-        f"{emoji} {title}：{name}({code})",
+        f"{emoji} {title}：{code} {display_name}",
         f"触发策略：{STRATEGY_TAG}",
         f"信号日期：{trigger_date}",
         f"现价：{price:.2f}",
@@ -1449,19 +1549,45 @@ def fetch_online_daily(code, tail=260):
         return None
 
 
+def _seen_key(item):
+    """兼容旧版字符串去重记录，并统一成 代码|类型|日期。"""
+    if isinstance(item, (list, tuple)) and len(item) >= 3:
+        return "|".join(str(x) for x in item[:3])
+    return str(item)
+
+
 def load_seen():
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return set(data) if isinstance(data, list) else set()
+        if isinstance(data, list):
+            return {_seen_key(x) for x in data}
+        if isinstance(data, dict):
+            keys = data.get("sent") or data.get("keys") or []
+            return {_seen_key(x) for x in keys}
+        return set()
     except Exception:
         return set()
 
 
 def save_seen():
     try:
+        # 只保留近 30 天记录，避免 JSON 无限膨胀；当天的代码+信号类型仍会去重。
+        today = datetime.now().date()
+        kept = []
+        for key in sorted(SENT_FORMAL | SENT_CANDIDATE):
+            parts = key.split("|")
+            if len(parts) >= 3:
+                try:
+                    signal_date = datetime.strptime(parts[2], "%Y-%m-%d").date()
+                    if (today - signal_date).days <= 30:
+                        kept.append(key)
+                except ValueError:
+                    kept.append(key)
+            else:
+                kept.append(key)
         with open(SEEN_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(SENT_FORMAL | SENT_CANDIDATE), f, ensure_ascii=False, indent=2)
+            json.dump(kept, f, ensure_ascii=False, indent=2)
     except Exception as e:
         print("去重状态保存失败:", e, flush=True)
 
@@ -1503,6 +1629,17 @@ def main():
     universe = build_universe(force=False)
     if not universe:
         raise SystemExit("股票列表为空，请检查 TDX_DIR、网络或在线数据源")
+
+    # 行情接口也会返回名称；若股票池名称仍是代码，用实时行情补齐。
+    quotes_for_names, _ = get_quotes(universe)
+    name_updated = 0
+    for i, (code, name) in enumerate(universe):
+        quote_name = (quotes_for_names.get(code) or {}).get("name")
+        if quote_name and quote_name != code and (not name or name == code):
+            universe[i] = (code, quote_name)
+            name_updated += 1
+    if name_updated:
+        print(f"实时行情补齐股票名称: {name_updated} 只", flush=True)
 
     if ENABLE_FINANCIAL_FILTER:
         financial_df = refresh_financial(universe=universe)
@@ -1581,6 +1718,8 @@ def main():
                 q = quotes.get(code) if isinstance(quotes, dict) else None
                 if q is not None and not isinstance(q, dict):
                     q = None
+                if q and q.get("name") and (not name or name == code):
+                    name = str(q["name"]).strip()
                 df = merge_today(df, q)
                 if df is None or len(df) < 80:
                     continue
@@ -1646,8 +1785,8 @@ def main():
                 if FORCE_TEST == "匹配":
                     scanned += 1
                     if sig == "买":
-                        today = now.strftime("%Y-%m-%d")
-                        key = (code, "买", today)
+                        today = trigger_date or now.strftime("%Y-%m-%d")
+                        key = f"{code}|买|{today}"
                         if key not in SENT_FORMAL:
                             title, msg = signal_message(
                                 code, name, sig, trigger_date, price, detail
@@ -1664,9 +1803,9 @@ def main():
                 if not sig:
                     continue
 
-                today = now.strftime("%Y-%m-%d")
+                today = trigger_date or now.strftime("%Y-%m-%d")
                 if sig == "买":
-                    key = (code, "买", today)
+                    key = f"{code}|买|{today}"
                     if key not in SENT_FORMAL:
                         title, msg = signal_message(
                             code, name, sig, trigger_date, price, detail
@@ -1681,7 +1820,7 @@ def main():
                         formal_count += 1
 
                 elif sig == "候选":
-                    key = (code, "候选", today)
+                    key = f"{code}|候选|{today}"
                     if key not in SENT_CANDIDATE:
                         title, msg = signal_message(
                             code, name, sig, trigger_date, price, detail
