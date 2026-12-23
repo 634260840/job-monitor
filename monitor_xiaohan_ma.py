@@ -31,10 +31,10 @@ import sys
 import json
 import time
 import glob
-import math
 import struct
 import requests
 import pandas as pd
+
 from datetime import datetime, time as dtime, timezone, timedelta
 
 # ============================================================
@@ -74,6 +74,7 @@ PUSH_TYPE = os.environ.get("PUSH_TYPE", "").strip().lower()
 PUSH_URL = os.environ.get("PUSH_URL", "").strip()
 
 FORCE_TEST = os.environ.get("FORCE_TEST", "").strip()
+
 TEST_CODES = [
     x.strip()
     for x in os.environ.get(
@@ -180,6 +181,7 @@ def market_phase(dt=None):
         return "close_auction"
     if dtime(15, 0) < t <= dtime(16, 30):
         return "after_close"
+
     return "closed"
 
 
@@ -202,7 +204,6 @@ def normalize_code(code):
     支持：
     601018
     sh601018
-    601018.SH
     601018.SH
     """
     if code is None:
@@ -240,6 +241,58 @@ def bare_code(code):
 def market_prefix(code):
     code = normalize_code(code)
     return code[:2]
+
+
+# ============================================================
+# 数据清洗
+# ============================================================
+
+def clean_price_volume_data(df):
+    """
+    将价格、成交量、成交额和指标列强制转换为数值类型。
+
+    这是解决以下错误的关键：
+    pandas.errors.DataError: No numeric types to aggregate
+    """
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    df = df.copy()
+
+    numeric_columns = [
+        "open", "high", "low", "close",
+        "volume", "amount",
+        "MA5", "MA10", "MA20", "MA30", "MA60",
+        "VOL_MA5", "VOL_MA20",
+        "K", "D", "J",
+        "MA20_BIAS",
+    ]
+
+    for col in numeric_columns:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        df = df.dropna(subset=["date"])
+        df = df.drop_duplicates(subset=["date"], keep="last")
+        df = df.sort_values("date").reset_index(drop=True)
+
+    required_price_cols = ["open", "high", "low", "close"]
+
+    for col in required_price_cols:
+        if col in df.columns:
+            df = df[df[col].notna() & (df[col] > 0)]
+
+    if "volume" in df.columns:
+        df["volume"] = df["volume"].fillna(0)
+        df.loc[df["volume"] < 0, "volume"] = 0
+
+    if "amount" in df.columns:
+        df["amount"] = df["amount"].fillna(0)
+        df.loc[df["amount"] < 0, "amount"] = 0
+
+    return df.reset_index(drop=True)
 
 
 # ============================================================
@@ -289,10 +342,7 @@ def parse_tdx_day(file_path):
             return pd.DataFrame()
 
         df = pd.DataFrame(rows)
-        df["date"] = pd.to_datetime(df["date"], format="%Y%m%d")
-        df = df.drop_duplicates(subset=["date"])
-        df = df.sort_values("date").reset_index(drop=True)
-        return df
+        return clean_price_volume_data(df)
 
     except Exception as exc:
         print(f"[日线读取失败] {file_path}：{exc}", flush=True)
@@ -360,8 +410,7 @@ def fetch_online_daily(code, count=120):
     注意：
     - 本地通达信通常是不复权数据；
     - 在线接口这里使用 qfq；
-    - 若你的通达信策略必须严格使用不复权数据，应关闭在线兜底，
-      或改成与通达信完全一致的复权口径。
+    - 若策略必须严格使用不复权数据，应关闭在线兜底。
     """
     code = normalize_code(code)
     digits = code[2:]
@@ -400,7 +449,7 @@ def fetch_online_daily(code, count=120):
                 continue
 
             rows.append({
-                "date": pd.to_datetime(parts[0]),
+                "date": pd.to_datetime(parts[0], errors="coerce"),
                 "open": float(parts[1]),
                 "close": float(parts[2]),
                 "high": float(parts[3]),
@@ -410,7 +459,7 @@ def fetch_online_daily(code, count=120):
             })
 
         df = pd.DataFrame(rows)
-        return df.drop_duplicates(subset=["date"]).sort_values("date")
+        return clean_price_volume_data(df)
 
     except Exception as exc:
         print(f"[在线日线失败] {code}：{exc}", flush=True)
@@ -424,21 +473,6 @@ def fetch_online_daily(code, count=120):
 def fetch_tencent_quotes(codes):
     """
     腾讯批量实时行情。
-
-    返回：
-    {
-        "sh601018": {
-            "name": "...",
-            "price": 3.89,
-            "open": ...,
-            "high": ...,
-            "low": ...,
-            "volume": ...,
-            "prev_close": ...,
-            "date": "20261223",
-            "time": "150000"
-        }
-    }
     """
     if not codes:
         return {}
@@ -520,7 +554,7 @@ def merge_realtime_bar(df, quote, code):
     if df is None or df.empty or quote is None:
         return df
 
-    df = df.copy()
+    df = clean_price_volume_data(df)
     today = now_cn().strftime("%Y%m%d")
 
     # 优先使用行情时间中的日期；没有则用北京时间日期。
@@ -559,14 +593,14 @@ def merge_realtime_bar(df, quote, code):
         df.loc[idx, "close"] = price
 
         # 若历史成交量为 0，而实时成交量有效，则覆盖。
-        if float(df.loc[idx, "volume"] or 0) <= 0 and volume > 0:
+        old_volume = float(df.loc[idx, "volume"] or 0)
+
+        if old_volume <= 0 and volume > 0:
             df.loc[idx, "volume"] = volume
         else:
             # 盘中累计成交量通常应取较大值，避免数据回退。
-            df.loc[idx, "volume"] = max(
-                float(df.loc[idx, "volume"] or 0),
-                volume
-            )
+            df.loc[idx, "volume"] = max(old_volume, volume)
+
     elif qdate > last_date:
         new_row = {
             "date": qdate,
@@ -577,9 +611,13 @@ def merge_realtime_bar(df, quote, code):
             "volume": volume,
             "amount": 0.0,
         }
-        df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
-    return df
+        df = pd.concat(
+            [df, pd.DataFrame([new_row])],
+            ignore_index=True
+        )
+
+    return clean_price_volume_data(df)
 
 
 # ============================================================
@@ -587,41 +625,91 @@ def merge_realtime_bar(df, quote, code):
 # ============================================================
 
 def calc_ma(df, window):
-    return df["close"].rolling(window=window, min_periods=window).mean()
+    return (
+        df["close"]
+        .rolling(window=window, min_periods=window)
+        .mean()
+    )
 
 
 def calc_kdj(df, n=9, m1=3, m2=3):
-    low_n = df["low"].rolling(n, min_periods=n).min()
-    high_n = df["high"].rolling(n, min_periods=n).max()
+    """
+    计算 KDJ。
 
-    rsv = (
-        (df["close"] - low_n)
-        / (high_n - low_n).replace(0, pd.NA)
-        * 100
-    )
+    即使输入列被读成 object/string，也会先转换为 float64。
+    遇到全部无效价格时，返回与原索引一致的空 Series。
+    """
+    if df is None or df.empty:
+        empty = pd.Series(dtype="float64")
+        return empty, empty, empty
+
+    high = pd.to_numeric(df["high"], errors="coerce")
+    low = pd.to_numeric(df["low"], errors="coerce")
+    close = pd.to_numeric(df["close"], errors="coerce")
+
+    valid = high.notna() & low.notna() & close.notna()
+
+    k_all = pd.Series(index=df.index, dtype="float64")
+    d_all = pd.Series(index=df.index, dtype="float64")
+    j_all = pd.Series(index=df.index, dtype="float64")
+
+    if not valid.any():
+        return k_all, d_all, j_all
+
+    high_v = high[valid]
+    low_v = low[valid]
+    close_v = close[valid]
+
+    lowest_low = low_v.rolling(window=n, min_periods=1).min()
+    highest_high = high_v.rolling(window=n, min_periods=1).max()
+
+    denominator = highest_high - lowest_low
+    denominator = denominator.replace(0, pd.NA)
+
+    rsv = (close_v - lowest_low) / denominator * 100
+    rsv = rsv.fillna(50).astype("float64")
 
     k = rsv.ewm(alpha=1 / m1, adjust=False).mean()
     d = k.ewm(alpha=1 / m2, adjust=False).mean()
     j = 3 * k - 2 * d
 
-    return k, d, j
+    k_all.loc[valid] = k
+    d_all.loc[valid] = d
+    j_all.loc[valid] = j
+
+    return k_all, d_all, j_all
 
 
 def calc_indicators(df):
-    df = df.copy()
+    df = clean_price_volume_data(df)
+
+    if df.empty:
+        return df
 
     for n in (5, 10, 20, 30, 60):
         df[f"MA{n}"] = calc_ma(df, n)
 
-    df["VOL_MA5"] = df["volume"].rolling(VOL_MA_SHORT, min_periods=VOL_MA_SHORT).mean()
-    df["VOL_MA20"] = df["volume"].rolling(VOL_MA_LONG, min_periods=VOL_MA_LONG).mean()
+    df["VOL_MA5"] = (
+        df["volume"]
+        .rolling(VOL_MA_SHORT, min_periods=VOL_MA_SHORT)
+        .mean()
+    )
+
+    df["VOL_MA20"] = (
+        df["volume"]
+        .rolling(VOL_MA_LONG, min_periods=VOL_MA_LONG)
+        .mean()
+    )
 
     k, d, j = calc_kdj(df, KDJ_N, KDJ_M1, KDJ_M2)
+
     df["K"] = k
     df["D"] = d
     df["J"] = j
 
-    df["MA20_BIAS"] = (df["close"] / df["MA20"] - 1) * 100
+    df["MA20_BIAS"] = (
+        df["close"] / df["MA20"] - 1
+    ) * 100
 
     return df
 
@@ -630,11 +718,19 @@ def calc_indicators(df):
 # 策略条件
 # ============================================================
 
+def safe_float(value):
+    try:
+        if pd.isna(value):
+            return None
+        return float(value)
+    except Exception:
+        return None
+
+
 def calculate_raw_condition(df):
     """
     计算原始买入条件。
 
-    这里按你之前的描述实现：
     1. 股价大于最低价格；
     2. 近 15 日没有快速暴跌；
     3. 近 8 日回踩 MA20 或 MA30；
@@ -642,25 +738,32 @@ def calculate_raw_condition(df):
     5. 量能处于合理区间；
     6. KDJ 在指定区间；
     7. MA20 乖离不超过 10%。
-
-    如果你的通达信公式还有其他条件，需要把对应部分补到这里。
     """
     if df is None or len(df) < 60:
-        return pd.Series(False, index=df.index), {}
+        empty = pd.Series(False, index=getattr(df, "index", None))
+        return empty, {}
 
-    df = calc_indicators(df)
-    i = df.index[-1]
-    prev = df.index[-2]
+    try:
+        df = calc_indicators(df)
+    except Exception as exc:
+        print(f"[指标计算失败] {type(exc).__name__}: {exc}", flush=True)
+        empty = pd.Series(False, index=df.index)
+        return empty, {"error": str(exc)}
 
-    close = df["close"]
-    open_p = df["open"]
-    volume = df["volume"]
+    if len(df) < 60:
+        empty = pd.Series(False, index=df.index)
+        return empty, {}
+
+    close = pd.to_numeric(df["close"], errors="coerce")
+    open_p = pd.to_numeric(df["open"], errors="coerce")
+    volume = pd.to_numeric(df["volume"], errors="coerce").fillna(0)
 
     # 1. 价格过滤
     price_ok = close > MIN_PRICE
 
     # 2. 近 15 日没有暴跌
     crash_ok = pd.Series(True, index=df.index)
+
     for n in range(1, FLASH_CRASH_DAYS + 1):
         if len(df) > n:
             crash_ok &= close / close.shift(n) > FLASH_CRASH_LIMIT
@@ -682,10 +785,12 @@ def calculate_raw_condition(df):
                 (low >= ma_value * PULLBACK_LOW)
                 & (low <= ma_value * PULLBACK_HIGH)
             )
+
             pullback_ok |= touched
 
     # 4. 当日企稳：收阳、收盘价高于开盘、收盘站上 MA5/MA10/MA20
     bullish = close > open_p
+
     stand_ma = (
         (close > df["MA5"])
         & (close > df["MA10"])
@@ -697,6 +802,7 @@ def calculate_raw_condition(df):
     vol_ma20 = df["VOL_MA20"]
 
     volume_ratio = volume / vol_ma20.replace(0, pd.NA)
+
     volume_ok = (
         (volume >= vol_ma20 * VOL_LOW_RATIO)
         & (volume <= vol_ma20 * VOL_HIGH_RATIO)
@@ -731,7 +837,7 @@ def calculate_raw_condition(df):
         & bias_ok
     )
 
-    raw = raw.fillna(False)
+    raw = raw.fillna(False).astype(bool)
 
     detail = {
         "price_ok": bool(price_ok.iloc[-1]),
@@ -743,21 +849,26 @@ def calculate_raw_condition(df):
         "volume_rise": bool(volume_rise.iloc[-1]),
         "kdj_ok": bool(kdj_ok.iloc[-1]),
         "bias_ok": bool(bias_ok.iloc[-1]),
-        "k": float(df["K"].iloc[-1]) if pd.notna(df["K"].iloc[-1]) else None,
-        "d": float(df["D"].iloc[-1]) if pd.notna(df["D"].iloc[-1]) else None,
-        "j": float(df["J"].iloc[-1]) if pd.notna(df["J"].iloc[-1]) else None,
-        "bias": float(df["MA20_BIAS"].iloc[-1]) if pd.notna(df["MA20_BIAS"].iloc[-1]) else None,
-        "volume_ratio": float(volume_ratio.iloc[-1]) if pd.notna(volume_ratio.iloc[-1]) else None,
-        "ma5": float(df["MA5"].iloc[-1]) if pd.notna(df["MA5"].iloc[-1]) else None,
-        "ma10": float(df["MA10"].iloc[-1]) if pd.notna(df["MA10"].iloc[-1]) else None,
-        "ma20": float(df["MA20"].iloc[-1]) if pd.notna(df["MA20"].iloc[-1]) else None,
-        "ma30": float(df["MA30"].iloc[-1]) if pd.notna(df["MA30"].iloc[-1]) else None,
-        "ma60": float(df["MA60"].iloc[-1]) if pd.notna(df["MA60"].iloc[-1]) else None,
-        "close": float(close.iloc[-1]),
-        "date": df["date"].iloc[-1].strftime("%Y-%m-%d"),
+        "k": safe_float(df["K"].iloc[-1]),
+        "d": safe_float(df["D"].iloc[-1]),
+        "j": safe_float(df["J"].iloc[-1]),
+        "bias": safe_float(df["MA20_BIAS"].iloc[-1]),
+        "volume_ratio": safe_float(volume_ratio.iloc[-1]),
+        "ma5": safe_float(df["MA5"].iloc[-1]),
+        "ma10": safe_float(df["MA10"].iloc[-1]),
+        "ma20": safe_float(df["MA20"].iloc[-1]),
+        "ma30": safe_float(df["MA30"].iloc[-1]),
+        "ma60": safe_float(df["MA60"].iloc[-1]),
+        "close": safe_float(close.iloc[-1]),
+        "date": (
+            df["date"].iloc[-1].strftime("%Y-%m-%d")
+            if pd.notna(df["date"].iloc[-1])
+            else ""
+        ),
     }
 
     missing = []
+
     if not detail["price_ok"]:
         missing.append("价格")
     if not detail["crash_ok"]:
@@ -787,8 +898,6 @@ def apply_filter(raw_signal, cooldown=SIGNAL_COOLDOWN_BARS):
     模拟通达信 FILTER(X,N)：
     信号出现后，未来 N 根 K 线内不再出现信号。
 
-    注意：
-    通达信 FILTER 的具体边界在不同版本中可能略有差异。
     本实现采用：
     命中后跳过后续 cooldown 根 K 线。
     """
@@ -816,7 +925,7 @@ def load_universe(day_files, quotes):
 
     排除：
     - 指数、基金、债券等非普通股票；
-    - 名称中含 ST、退、停牌等风险标记的股票。
+    - 名称中含 ST、退等风险标记的股票。
 
     如果名称接口没有返回，默认保留，避免误删。
     """
@@ -825,10 +934,10 @@ def load_universe(day_files, quotes):
     for code, path in day_files.items():
         digits = bare_code(code)
 
-        # 只保留普通股票代码。
-        if not (
-            digits.startswith(("60", "00", "30", "68", "83", "87", "43", "92"))
-        ):
+        if not digits.startswith((
+            "60", "00", "30", "68",
+            "83", "87", "43", "92"
+        )):
             continue
 
         quote = quotes.get(code, {})
@@ -862,6 +971,7 @@ def load_seen():
             return data
         if isinstance(data, list):
             return {str(x): True for x in data}
+
     except Exception as exc:
         print(f"[去重文件读取失败] {exc}", flush=True)
 
@@ -932,7 +1042,7 @@ def popup_and_sound(title, msg):
     Windows 本地弹窗和声音。
 
     GitHub Actions 是 Linux，弹窗不会生效，也不会报错。
-    这里不再调用 send_dingtalk，避免重复推送。
+    这里不调用 send_dingtalk，避免重复推送。
     """
     if sys.platform != "win32":
         return
@@ -1049,7 +1159,7 @@ def get_daily_df(code, quote=None):
     if df is None or len(df) < 60:
         return None
 
-    return df
+    return clean_price_volume_data(df)
 
 
 def process_one(code, name, quote, seen, diagnostics=False):
@@ -1060,59 +1170,77 @@ def process_one(code, name, quote, seen, diagnostics=False):
     - 有最终信号：返回 signal dict
     - 无信号：返回 None
     """
-    df = get_daily_df(code, quote)
-    if df is None or len(df) < 60:
-        if diagnostics:
+    try:
+        df = get_daily_df(code, quote)
+
+        if df is None or len(df) < 60:
+            if diagnostics:
+                print(
+                    f"[跳过] {code} {name}：有效K线不足",
+                    flush=True
+                )
+            return None
+
+        raw, detail = calculate_raw_condition(df)
+
+        if detail.get("error"):
             print(
-                f"[跳过] {code} {name}：有效K线不足",
+                f"[数据异常] {code} {name}：{detail['error']}",
                 flush=True
             )
-        return None
+            return None
 
-    raw, detail = calculate_raw_condition(df)
-    filtered = apply_filter(raw)
+        filtered = apply_filter(raw)
 
-    trigger_date = detail.get("date", "")
-    price = detail.get("close", 0.0)
+        trigger_date = detail.get("date", "")
+        price = detail.get("close", 0.0)
 
-    # 只有最终过滤条件成立，才算买入信号。
-    if not bool(filtered.iloc[-1]):
-        if diagnostics:
-            missing = detail.get("missing", [])
+        # 只有最终过滤条件成立，才算买入信号。
+        if not bool(filtered.iloc[-1]):
+            if diagnostics:
+                missing = detail.get("missing", [])
+                print(
+                    f"[未触发] {code} {name} "
+                    f"日期={trigger_date} "
+                    f"价格={price:.2f} "
+                    f"原始={bool(raw.iloc[-1])} "
+                    f"过滤后={bool(filtered.iloc[-1])} "
+                    f"缺失={','.join(missing) if missing else '无'} "
+                    f"K={detail.get('k')} "
+                    f"D={detail.get('d')} "
+                    f"J={detail.get('j')} "
+                    f"乖离={detail.get('bias')}",
+                    flush=True
+                )
+            return None
+
+        dedup_key = f"{bare_code(code)}|{trigger_date}"
+
+        if dedup_key in seen:
             print(
-                f"[未触发] {code} {name} "
-                f"日期={trigger_date} "
-                f"价格={price:.2f} "
-                f"原始={bool(raw.iloc[-1])} "
-                f"过滤后={bool(filtered.iloc[-1])} "
-                f"缺失={','.join(missing) if missing else '无'} "
-                f"K={detail.get('k')} "
-                f"D={detail.get('d')} "
-                f"J={detail.get('j')} "
-                f"乖离={detail.get('bias')}",
+                f"[已去重] {code} {name} {trigger_date}",
                 flush=True
             )
-        return None
+            return None
 
-    dedup_key = f"{bare_code(code)}|{trigger_date}"
+        signal = {
+            "code": code,
+            "name": name,
+            "date": trigger_date,
+            "price": price,
+            "detail": detail,
+            "dedup_key": dedup_key,
+        }
 
-    if dedup_key in seen:
+        return signal
+
+    except Exception as exc:
         print(
-            f"[已去重] {code} {name} {trigger_date}",
+            f"[单只股票处理失败] {code} {name}："
+            f"{type(exc).__name__}: {exc}",
             flush=True
         )
         return None
-
-    signal = {
-        "code": code,
-        "name": name,
-        "date": trigger_date,
-        "price": price,
-        "detail": detail,
-        "dedup_key": dedup_key,
-    }
-
-    return signal
 
 
 # ============================================================
@@ -1133,7 +1261,11 @@ def send_force_test():
 # ============================================================
 
 def run_once():
-    print(f"[启动] 北京时间：{now_cn().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(
+        f"[启动] 北京时间："
+        f"{now_cn().strftime('%Y-%m-%d %H:%M:%S')}",
+        flush=True
+    )
     print(f"[模式] FORCE_TEST={FORCE_TEST or '全市场'}", flush=True)
     print(f"[时区] TZ={os.environ.get('TZ', '未设置')}", flush=True)
     print(f"[行情] PUSH_TYPE={PUSH_TYPE or '未设置'}", flush=True)
@@ -1158,7 +1290,6 @@ def run_once():
         print(f"[匹配模式] 测试股票：{', '.join(codes)}", flush=True)
 
         quotes = fetch_tencent_quotes(codes)
-
         signals = []
 
         for code in codes:
@@ -1204,7 +1335,10 @@ def run_once():
 
     # 全市场正式模式。
     day_files = scan_day_files()
-    print(f"[日线] 当前可用 .day 文件数：{len(day_files)}", flush=True)
+    print(
+        f"[日线] 当前可用 .day 文件数：{len(day_files)}",
+        flush=True
+    )
 
     if not day_files:
         print("[错误] 没有扫描到日线文件", flush=True)
@@ -1220,7 +1354,7 @@ def run_once():
     print(f"[股票池] 过滤后：{len(universe)} 只", flush=True)
 
     signals = []
-    candidates = []
+    error_count = 0
 
     # 全市场扫描时，每 500 只输出一次进度。
     for idx, item in enumerate(universe, 1):
@@ -1267,7 +1401,8 @@ def run_once():
     save_seen(seen)
 
     print(
-        f"[扫描完成] 正式信号 {len(signals)}，候选 {len(candidates)}",
+        f"[扫描完成] 正式信号 {len(signals)}，"
+        f"异常股票 {error_count}",
         flush=True
     )
 
