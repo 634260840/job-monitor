@@ -12,20 +12,9 @@ on:
         required: false
         default: "true"
 
-  # 以下 cron 全部为 UTC。
-  # 北京时间 = UTC + 8。
-  #
-  # A股时间：
-  # 09:15-09:25 开盘集合竞价
-  # 09:30-11:30 上午连续竞价
-  # 13:00-14:57 下午连续竞价
-  # 14:57-15:00 收盘集合竞价
-  # 15:00 收盘
-  #
-  # 15:05 再跑一次，用于确认收盘价。
-  # 16:30 再跑一次，用于尝试使用通达信当日盘后日线。
+  # cron 全部为 UTC，北京时间 = UTC + 8。
   schedule:
-    # 北京时间 09:15，开盘集合竞价开始
+    # 北京时间 09:15
     - cron: "15 1 * * 1-5"
 
     # 北京时间 09:20、09:25
@@ -40,16 +29,16 @@ on:
     # 北京时间 13:00-14:55，每 5 分钟
     - cron: "0,5,10,15,20,25,30,35,40,45,50,55 5-6 * * 1-5"
 
-    # 北京时间 14:57，收盘集合竞价开始
+    # 北京时间 14:57
     - cron: "57 6 * * 1-5"
 
-    # 北京时间 15:00，收盘
+    # 北京时间 15:00
     - cron: "0 7 * * 1-5"
 
-    # 北京时间 15:05，收盘后复核
+    # 北京时间 15:05
     - cron: "5 7 * * 1-5"
 
-    # 北京时间 16:30，尝试等待通达信当日完整日线
+    # 北京时间 16:30，尝试获取盘后完整日线
     - cron: "30 8 * * 1-5"
 
 jobs:
@@ -150,25 +139,18 @@ jobs:
           PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE }}
           PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL }}
 
-          # 留空就是全市场正式监控。
-          # 手动运行时可输入：
-          #   空      = 全市场
-          #   匹配    = 只扫描 TEST_CODES
-          #   买      = 强制测试发送
+          # 留空：全市场正式监控
+          # 匹配：只扫描 TEST_CODES
+          # 买：强制测试钉钉
           FORCE_TEST: ${{ github.event.inputs.force_test || '' }}
 
-          # 匹配模式下的测试股票；正式全市场模式不会使用。
           TEST_CODES: "601018,600626,600801,600519"
           MATCH_ONCE: "true"
 
           SCAN_ONCE: ${{ github.event_name == 'schedule' && 'true' || (github.event.inputs.scan_once || 'true') }}
 
-          # 由 Python 按北京时间判断是否处于交易时段。
           FORCE_TRADING_TIME: "false"
-
-          # 盘后允许在线补当天日线。
           ALLOW_ONLINE_DAILY: "true"
-
           ENABLE_FINANCIAL_FILTER: "false"
           ENABLE_TURNOVER_FILTER: "false"
 
