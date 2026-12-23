@@ -1,142 +1,118 @@
 # -*- coding: utf-8 -*-
 """
-秦川均线回踩买点监测程序
+小韩均线回踩买点监控
+====================
 
-功能：
-1. 读取通达信本地日线；
-2. 腾讯 / 新浪 / 东方财富实时行情；
-3. 复刻主图买点：趋势多头、均线紧凑或发散、回踩、企稳、量能、KDJ；
-4. 可选财务过滤、换手率过滤；
-5. 盘中候选提醒，收盘正式信号；
-6. 本地日志、Windows 弹窗、声音、钉钉机器人。
+运行模式：
+1. 全市场正式监控：
+   FORCE_TEST 留空
 
-说明：
-- 本程序只做数据扫描和提醒，不构成投资建议。
-- 通达信本地 .day 通常是不复权数据；如股票发生除权除息，建议统一使用前复权数据。
-- 财务数据接口依赖 akshare/东方财富，若取不到则按配置决定是否放行。
+2. 只扫描指定股票：
+   FORCE_TEST=匹配
+   TEST_CODES=601018,600626,600801,600519
+
+3. 强制发送一条测试消息：
+   FORCE_TEST=买
+
+环境变量：
+   PUSH_TYPE=dingtalk
+   PUSH_URL=钉钉机器人完整地址
+   SCAN_ONCE=true
+   FORCE_TRADING_TIME=false
+   ALLOW_ONLINE_DAILY=true
+   ENABLE_FINANCIAL_FILTER=false
+   ENABLE_TURNOVER_FILTER=false
+   TDX_DIR=通达信日线目录
+   TZ=Asia/Shanghai
 """
 
 import os
 import sys
-import re
-import time
-import traceback
-import glob
 import json
+import time
+import glob
+import math
 import struct
-import shutil
-import zipfile
-import ctypes
-import threading
-
-try:
-    import winsound
-except ImportError:
-    winsound = None
 import requests
-import numpy as np
 import pandas as pd
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, time as dtime, timezone, timedelta
 
-try:
-    import akshare as ak
-except Exception:
-    ak = None
+# ============================================================
+# 基础配置
+# ============================================================
 
-# ===================== 配置区 =====================
+CN_TZ = timezone(timedelta(hours=8))
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-IS_WINDOWS = sys.platform.startswith("win")
 
-DEFAULT_LOCAL_DIR = r"D:\new_tdx" if IS_WINDOWS else os.path.join(BASE_DIR, "tdx_data")
-TDX_DIR = os.getenv("TDX_DIR", DEFAULT_LOCAL_DIR)
+TDX_DIR = os.environ.get(
+    "TDX_DIR",
+    r"D:\new_tdx"
+).strip()
 
-CACHE_DIR = os.getenv(
+CACHE_DIR = os.environ.get(
     "CACHE_DIR",
-    r"D:\tdx_monitor\cache_all" if IS_WINDOWS else os.path.join(BASE_DIR, "cache_all")
-)
-UPDATE_TMP = os.getenv(
-    "UPDATE_TMP",
-    r"D:\tdx_monitor\update_tmp" if IS_WINDOWS else os.path.join(BASE_DIR, "update_tmp")
-)
-SIGNAL_LOG = os.getenv(
-    "SIGNAL_LOG",
-    r"D:\tdx_monitor\小韩MA信号记录.txt" if IS_WINDOWS else os.path.join(BASE_DIR, "小韩MA信号记录.txt")
-)
-CANDIDATE_LOG = os.getenv(
-    "CANDIDATE_LOG",
-    r"D:\tdx_monitor\小韩MA盘中候选.txt" if IS_WINDOWS else os.path.join(BASE_DIR, "小韩MA盘中候选.txt")
-)
-UNIVERSE_FILE = os.getenv("UNIVERSE_FILE", os.path.join(CACHE_DIR, "universe.csv"))
-FINANCIAL_FILE = os.getenv("FINANCIAL_FILE", os.path.join(CACHE_DIR, "financial.csv"))
-FLOAT_SHARE_FILE = os.getenv("FLOAT_SHARE_FILE", os.path.join(CACHE_DIR, "float_share.csv"))
-SEEN_FILE = os.getenv("SEEN_FILE", os.path.join(BASE_DIR, "seen_xiaohan_ma.json"))
+    os.path.join(BASE_DIR, "cache_all")
+).strip()
 
-# 钉钉机器人；优先读取 GitHub Actions 的 PUSH_URL。
-WEBHOOK = os.getenv(
-    "PUSH_URL",
-    "https://oapi.dingtalk.com/robot/send?access_token=替换为你的access_token"
-)
-PUSH_TYPE = os.getenv("PUSH_TYPE", "dingtalk").lower()
-STRATEGY_TAG = "小韩MA公式"
+SEEN_FILE = os.environ.get(
+    "SEEN_FILE",
+    os.path.join(BASE_DIR, "seen_xiaohan_ma.json")
+).strip()
 
-# 测试模式：None / "买" / "候选" / "匹配"。
-# 匹配模式只检查 TEST_CODES；只有最终买入信号才输出和推送。
-FORCE_TEST = os.getenv("FORCE_TEST") or None
+SIGNAL_FILE = os.environ.get(
+    "SIGNAL_FILE",
+    os.path.join(BASE_DIR, "小韩MA信号记录.txt")
+).strip()
+
+CANDIDATE_FILE = os.environ.get(
+    "CANDIDATE_FILE",
+    os.path.join(BASE_DIR, "小韩MA盘中候选.txt")
+).strip()
+
+PUSH_TYPE = os.environ.get("PUSH_TYPE", "").strip().lower()
+PUSH_URL = os.environ.get("PUSH_URL", "").strip()
+
+FORCE_TEST = os.environ.get("FORCE_TEST", "").strip()
 TEST_CODES = [
     x.strip()
-    for x in os.getenv(
-        "TEST_CODES", "601018,600626,600801,600519"
+    for x in os.environ.get(
+        "TEST_CODES",
+        "601018,600626,600801,600519"
     ).split(",")
     if x.strip()
 ]
 
-# 匹配模式默认只扫描一轮；设为 false 可循环扫描。
-MATCH_ONCE = os.getenv(
-    "MATCH_ONCE",
-    "true" if FORCE_TEST == "匹配" else "false"
-).lower() in ("1", "true", "yes")
+MATCH_ONCE = os.environ.get("MATCH_ONCE", "").strip().lower() in {
+    "1", "true", "yes", "y", "on"
+}
 
-SCAN_ONCE = os.getenv(
-    "SCAN_ONCE",
-    "true" if not IS_WINDOWS else "false"
-).lower() in ("1", "true", "yes")
+if not MATCH_ONCE and FORCE_TEST in {"匹配", "match"}:
+    MATCH_ONCE = True
 
-# 测试模式直接跳过交易时段判断。
-FORCE_TRADING_TIME = os.getenv(
-    "FORCE_TRADING_TIME",
-    "false"
-).lower() in ("1", "true", "yes")
+SCAN_ONCE = os.environ.get("SCAN_ONCE", "true").strip().lower() in {
+    "1", "true", "yes", "y", "on"
+}
 
-if SCAN_ONCE or FORCE_TEST in ("买", "候选", "匹配"):
-    FORCE_TRADING_TIME = True
+FORCE_TRADING_TIME = os.environ.get(
+    "FORCE_TRADING_TIME", "false"
+).strip().lower() in {"1", "true", "yes", "y", "on"}
 
-USE_LOCAL_DATA_IN_TEST = os.getenv(
-    "USE_LOCAL_DATA_IN_TEST", "false"
-).lower() in ("1", "true", "yes")
-
-ALLOW_ONLINE_DAILY = os.getenv(
+ALLOW_ONLINE_DAILY = os.environ.get(
     "ALLOW_ONLINE_DAILY", "true"
-).lower() in ("1", "true", "yes")
+).strip().lower() in {"1", "true", "yes", "y", "on"}
 
-ENABLE_FINANCIAL_FILTER = os.getenv(
-    "ENABLE_FINANCIAL_FILTER",
-    "true" if IS_WINDOWS else "false"
-).lower() in ("1", "true", "yes")
+ENABLE_FINANCIAL_FILTER = os.environ.get(
+    "ENABLE_FINANCIAL_FILTER", "false"
+).strip().lower() in {"1", "true", "yes", "y", "on"}
 
-ENABLE_TURNOVER_FILTER = os.getenv(
-    "ENABLE_TURNOVER_FILTER",
-    "true" if IS_WINDOWS else "false"
-).lower() in ("1", "true", "yes")
+ENABLE_TURNOVER_FILTER = os.environ.get(
+    "ENABLE_TURNOVER_FILTER", "false"
+).strip().lower() in {"1", "true", "yes", "y", "on"}
 
-SCAN_INTERVAL_SEC = 60
-UNIVERSE_REFRESH_SEC = 86400
-FINANCIAL_REFRESH_SEC = 86400 * 7
-FLOAT_REFRESH_SEC = 86400
-
-ENABLE_INTRADAY_CANDIDATE_ALERT = True
-ENABLE_CLOSE_CONFIRM_ALERT = True
-
+# 策略参数
 MIN_PRICE = 2.0
+
 FLASH_CRASH_DAYS = 15
 FLASH_CRASH_LIMIT = 0.92
 
@@ -157,1688 +133,245 @@ KDJ_K_MIN = 45
 KDJ_K_MAX = 88
 
 SIGNAL_COOLDOWN_BARS = 10
-MAIN_BOARD_ONLY = True
-AUTO_UPDATE_LOCAL_DATA = True
-VIPDATA_ZIP = "https://data.tdx.com.cn/vipdoc/hsjday.zip"
 
 os.makedirs(CACHE_DIR, exist_ok=True)
-os.makedirs(UPDATE_TMP, exist_ok=True)
-
-SENT_FORMAL = set()
-SENT_CANDIDATE = set()
-LAST_UNIVERSE_UPDATE = 0
-LAST_FINANCIAL_UPDATE = 0
-LAST_FLOAT_UPDATE = 0
-LAST_DATA_UPDATE_DATE = None
-LAST_UPDATE_CHECK_DATE = None
 
 
-# ===================== 基础工具 =====================
-def extract_stock_code(path: str) -> str:
-    name = os.path.basename(path).lower()
-    m = re.search(r"(\d{6})", name)
-    if m:
-        return m.group(1)
-    digits = re.sub(r"\D", "", name)
-    return digits[-6:] if len(digits) >= 6 else ""
+# ============================================================
+# 时间工具
+# ============================================================
+
+def now_cn():
+    """统一返回北京时间。"""
+    return datetime.now(CN_TZ)
 
 
-def is_main_board(code: str) -> bool:
-    code = str(code or "").zfill(6)
-    if not MAIN_BOARD_ONLY:
-        return code.startswith((
-            "000", "001", "002", "003", "300", "301",
-            "600", "601", "603", "605", "688"
-        ))
-    return code.startswith((
-        "600", "601", "603", "605",
-        "000", "001", "002", "003"
-    ))
+def market_phase(dt=None):
+    """
+    返回 A 股交易阶段。
+
+    pre_open       盘前
+    call_auction   开盘集合竞价
+    morning        上午连续竞价
+    lunch_break    午间休市
+    afternoon      下午连续竞价
+    close_auction  收盘集合竞价
+    after_close    收盘后
+    closed         非交易日或非交易时段
+    """
+    dt = dt or now_cn()
+
+    if dt.weekday() >= 5:
+        return "closed"
+
+    t = dt.time()
+
+    if dtime(9, 15) <= t < dtime(9, 25):
+        return "call_auction"
+    if dtime(9, 25) <= t < dtime(9, 30):
+        return "pre_open"
+    if dtime(9, 30) <= t < dtime(11, 30):
+        return "morning"
+    if dtime(11, 30) <= t < dtime(13, 0):
+        return "lunch_break"
+    if dtime(13, 0) <= t < dtime(14, 57):
+        return "afternoon"
+    if dtime(14, 57) <= t <= dtime(15, 0):
+        return "close_auction"
+    if dtime(15, 0) < t <= dtime(16, 30):
+        return "after_close"
+    return "closed"
 
 
-def is_st(name: str) -> bool:
-    u = str(name).upper()
-    return ("ST" in u) or ("退" in str(name)) or ("*" in str(name))
-
-
-def safe_float(x, default=np.nan):
-    try:
-        if pd.isna(x):
-            return default
-        return float(x)
-    except Exception:
-        return default
-
-
-def log_line(path: str, text: str):
-    try:
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(text + "\n")
-    except Exception as e:
-        print("写日志失败:", e, flush=True)
-
-
-def now_text():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def is_trading_time():
-    if FORCE_TRADING_TIME:
-        return True
-    now = datetime.now()
-    if now.weekday() >= 5:
-        return False
-    t = now.time()
-    return (
-        dtime(9, 25) <= t <= dtime(11, 30)
-        or dtime(13, 0) <= t <= dtime(15, 0)
-    )
-
-
-def is_after_close_confirm_time():
-    if FORCE_TRADING_TIME:
-        return True
-    now = datetime.now()
-    return now.weekday() < 5 and now.time() >= dtime(15, 5)
-
-
-def latest_trade_date_int():
-    now = datetime.now()
-    d = now.date()
-    if now.weekday() == 5:
-        d -= timedelta(days=1)
-    elif now.weekday() == 6:
-        d -= timedelta(days=2)
-    elif now.time() < dtime(15, 10):
-        d -= timedelta(days=1)
-        while d.weekday() >= 5:
-            d -= timedelta(days=1)
-    return int(d.strftime("%Y%m%d"))
-
-
-# ===================== 通达信本地数据 =====================
-def tdx_lday_dir(market: str) -> str:
-    candidates = [
-        os.path.join(TDX_DIR, "vipdoc", market, "lday"),
-        os.path.join(TDX_DIR, market, "lday"),
-        os.path.join(TDX_DIR, market),
-    ]
-    for folder in candidates:
-        if os.path.isdir(folder) and glob.glob(os.path.join(folder, "*.day")):
-            return folder
-    return candidates[0]
-
-
-def get_local_latest_date():
-    latest = 0
-    for market in ("sh", "sz"):
-        folder = tdx_lday_dir(market)
-        if not os.path.isdir(folder):
-            continue
-        files = glob.glob(os.path.join(folder, "*.day"))
-        for path in files[-300:]:
-            try:
-                with open(path, "rb") as f:
-                    buf = f.read()
-                n = len(buf) // 32
-                if n <= 0:
-                    continue
-                rec = struct.unpack("<IIIIIfII", buf[(n - 1) * 32:n * 32])
-                if rec[0] > latest:
-                    latest = int(rec[0])
-            except Exception:
-                continue
-    return latest
-
-
-def local_data_is_fresh():
-    latest = get_local_latest_date()
-    return latest > 0 and latest >= latest_trade_date_int()
-
-
-def download_and_update():
-    print("开始下载通达信日线数据:", VIPDATA_ZIP, flush=True)
-    zip_path = os.path.join(UPDATE_TMP, "hsjday.zip")
-    try:
-        with requests.get(
-            VIPDATA_ZIP,
-            stream=True,
-            timeout=120,
-            headers={"User-Agent": "Mozilla/5.0"}
-        ) as r:
-            r.raise_for_status()
-            with open(zip_path, "wb") as f:
-                for chunk in r.iter_content(1024 * 64):
-                    if chunk:
-                        f.write(chunk)
-
-        count = 0
-        with zipfile.ZipFile(zip_path, "r") as z:
-            for name in z.namelist():
-                low = name.lower()
-                if not low.endswith(".day"):
-                    continue
-
-                base = os.path.basename(name)
-                base_low = base.lower()
-
-                if base_low.startswith("sh"):
-                    dest_dir = tdx_lday_dir("sh")
-                    if not os.path.basename(dest_dir).lower() == "lday":
-                        dest_dir = os.path.join(TDX_DIR, "vipdoc", "sh", "lday")
-                elif base_low.startswith("sz"):
-                    dest_dir = tdx_lday_dir("sz")
-                    if not os.path.basename(dest_dir).lower() == "lday":
-                        dest_dir = os.path.join(TDX_DIR, "vipdoc", "sz", "lday")
-                else:
-                    continue
-
-                os.makedirs(dest_dir, exist_ok=True)
-                dest = os.path.join(dest_dir, base)
-                with z.open(name) as src, open(dest, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                count += 1
-
-        print(f"解压覆盖完成，共更新 {count} 个 .day 文件", flush=True)
-        try:
-            os.remove(zip_path)
-        except Exception:
-            pass
-        return count > 0
-    except Exception as e:
-        print("下载或解压失败:", e, flush=True)
-        return False
-
-
-def ensure_local_data(force_check=False, reason="启动"):
-    global LAST_UPDATE_CHECK_DATE, LAST_DATA_UPDATE_DATE
-
-    today = datetime.now().strftime("%Y-%m-%d")
-    if not force_check and LAST_UPDATE_CHECK_DATE == today:
-        return True
-
-    print(f"检查本地通达信日线数据({reason})...", flush=True)
-
-    existing_count = 0
-    for market in ("sh", "sz"):
-        existing_count += len(glob.glob(os.path.join(tdx_lday_dir(market), "*.day")))
-
-    print(f"当前可用日线文件数: {existing_count}", flush=True)
-
-    if existing_count >= 1000:
-        latest = get_local_latest_date()
-        print(f"本地已有日线，跳过重复下载；最新日期={latest}", flush=True)
-        LAST_UPDATE_CHECK_DATE = today
-        if latest > 0:
-            LAST_DATA_UPDATE_DATE = today
-        return True
-
-    if local_data_is_fresh():
-        print(f"本地日线已是最新({get_local_latest_date()})", flush=True)
-        LAST_UPDATE_CHECK_DATE = today
-        LAST_DATA_UPDATE_DATE = today
-        return True
-
-    if not AUTO_UPDATE_LOCAL_DATA:
-        print("本地日线非最新，且未开启自动下载", flush=True)
-        LAST_UPDATE_CHECK_DATE = today
-        return False
-
-    ok = download_and_update()
-    LAST_UPDATE_CHECK_DATE = today
-    if ok:
-        LAST_DATA_UPDATE_DATE = today
-    else:
-        print("自动更新失败，继续使用现有本地日线", flush=True)
-    return ok
-
-
-def read_tdx_day(path: str, tail=260):
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, "rb") as f:
-            buf = f.read()
-
-        n = len(buf) // 32
-        if n < 80:
-            return None
-
-        start = max(0, n - tail)
-        rows = []
-
-        for i in range(start, n):
-            rec = struct.unpack(
-                "<IIIIIfII",
-                buf[i * 32:(i + 1) * 32]
-            )
-            date = rec[0]
-            if date < 19900101:
-                continue
-            rows.append((
-                date,
-                rec[1] / 100.0,
-                rec[2] / 100.0,
-                rec[3] / 100.0,
-                rec[4] / 100.0,
-                rec[6],
-            ))
-
-        if len(rows) < 80:
-            return None
-
-        df = pd.DataFrame(
-            rows,
-            columns=["date", "open", "high", "low", "close", "volume"]
-        )
-        df["date"] = pd.to_datetime(df["date"].astype(str))
-        return df.reset_index(drop=True)
-    except Exception:
-        return None
-
-
-def is_recent(df: pd.DataFrame, max_age_days=45):
-    if df is None or df.empty:
-        return False
-    last = pd.Timestamp(df["date"].iloc[-1]).normalize()
-    today = pd.Timestamp(datetime.now().date())
-    return (today - last).days <= max_age_days
-
-
-# ===================== 股票列表 =====================
-def _normalize_code(value):
-    return re.sub(r"\D", "", str(value))[-6:].zfill(6)
-
-
-def _name_from_eastmoney():
-    out = {}
-    try:
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Referer": "https://quote.eastmoney.com/center/gridlist.html",
-        }
-        for market, board in ((0, 6), (1, 2)):
-            for page in range(1, 20):
-                url = (
-                    "https://push2.eastmoney.com/api/qt/clist/get"
-                    f"?pn={page}&pz=1000&po=1&np=1&fltt=2&invt=2"
-                    f"&fid=f12&fs=m:{market}+t:{board}"
-                    "&fields=f12,f14"
-                )
-                data = requests.get(url, timeout=15, headers=headers).json()
-                items = ((data or {}).get("data") or {}).get("diff") or []
-                if not items:
-                    break
-
-                for item in items:
-                    code = _normalize_code(item.get("f12"))
-                    name = str(item.get("f14") or "").strip()
-                    if code and name and name != code:
-                        out[code] = name
-
-                if len(items) < 1000:
-                    break
-        return out
-    except Exception as e:
-        print("东方财富名称获取失败:", e, flush=True)
-        return {}
-
-
-def _name_from_tencent(universe):
-    out = {}
-    symbols = []
-    for code, _ in universe:
-        prefix = "sh" if code.startswith(("6", "9")) else "sz"
-        symbols.append(prefix + code)
-
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Referer": "https://gu.qq.com/"
+def is_trading_time(dt=None):
+    phase = market_phase(dt)
+    return phase in {
+        "call_auction",
+        "morning",
+        "afternoon",
+        "close_auction",
     }
 
-    for i in range(0, len(symbols), 80):
-        chunk = symbols[i:i + 80]
-        url = "https://qt.gtimg.cn/q=" + ",".join(chunk)
-        try:
-            resp = requests.get(url, headers=headers, timeout=15)
-            resp.encoding = "gbk"
-            for block in resp.text.split(";"):
-                m = re.search(r'v_([a-z]{2}\d{6})="([^"]*)"', block)
-                if not m:
-                    continue
-                symbol, payload = m.groups()
-                parts = payload.split("~")
-                if len(parts) > 1:
-                    code = _normalize_code(symbol)
-                    name = parts[1].strip()
-                    if name and name != code:
-                        out[code] = name
-        except Exception:
-            continue
-        time.sleep(0.03)
-    return out
+
+# ============================================================
+# 代码格式
+# ============================================================
+
+def normalize_code(code):
+    """
+    支持：
+    601018
+    sh601018
+    601018.SH
+    601018.SH
+    """
+    if code is None:
+        return ""
+
+    code = str(code).strip().lower()
+
+    if "." in code:
+        left, right = code.split(".", 1)
+        if right in {"sh", "sz", "bj"}:
+            return f"{right}{left.zfill(6)}"
+        if left in {"sh", "sz", "bj"}:
+            return f"{left}{right.zfill(6)}"
+
+    if code.startswith(("sh", "sz", "bj")) and len(code) == 8:
+        return code
+
+    digits = "".join(ch for ch in code if ch.isdigit())
+    digits = digits.zfill(6)
+
+    if digits.startswith(("60", "68", "90", "11", "13", "50", "51", "56", "58")):
+        return f"sh{digits}"
+    if digits.startswith(("00", "30", "20", "12", "15", "16", "18")):
+        return f"sz{digits}"
+    if digits.startswith(("43", "83", "87", "88", "92")):
+        return f"bj{digits}"
+
+    return f"sh{digits}"
 
 
-def load_name_map(universe=None):
-    name_map = _name_from_eastmoney()
-    if name_map:
-        print(f"股票名称获取成功: {len(name_map)} 只", flush=True)
-        return name_map
-
-    if universe:
-        name_map = _name_from_tencent(universe)
-        if name_map:
-            print(f"腾讯名称获取成功: {len(name_map)} 只", flush=True)
-            return name_map
-
-    if ak is None:
-        return {}
-
-    try:
-        df = ak.stock_zh_a_spot_em()
-        if df is None or df.empty:
-            return {}
-
-        code_col = name_col = None
-        for col in df.columns:
-            c = str(col)
-            if "代码" in c or c.lower() == "code":
-                code_col = col
-            if "名称" in c or c.lower() == "name":
-                name_col = col
-
-        if not code_col or not name_col:
-            return {}
-
-        out = {}
-        for _, r in df.iterrows():
-            code = _normalize_code(r[code_col])
-            name = str(r[name_col]).strip()
-            if name and name != code:
-                out[code] = name
-        return out
-    except Exception as e:
-        print("拉取名称失败:", e, flush=True)
-        return {}
+def bare_code(code):
+    return normalize_code(code)[2:]
 
 
-def build_universe(force=False):
-    global LAST_UNIVERSE_UPDATE
+def market_prefix(code):
+    code = normalize_code(code)
+    return code[:2]
 
-    if os.getenv(
-        "USE_DAY_FILE_AS_UNIVERSE", "true"
-    ).lower() in ("1", "true", "yes"):
-        print("扫描通达信 day 文件作为股票池...", flush=True)
-        code_set = set()
-        samples = []
 
-        for market in ("sh", "sz"):
-            pattern = os.path.join(tdx_lday_dir(market), "*.day")
-            files = glob.glob(pattern)
-            print(
-                f"{market} 目录扫描文件数: {len(files)}，"
-                f"目录={tdx_lday_dir(market)}",
-                flush=True
-            )
+# ============================================================
+# 通达信日线读取
+# ============================================================
 
-            for path in files:
-                if len(samples) < 10:
-                    samples.append(os.path.basename(path))
-                code = extract_stock_code(path)
-                if is_main_board(code):
-                    code_set.add(code)
+def parse_tdx_day(file_path):
+    """
+    解析通达信 .day 文件。
 
-        print("文件名样例:", ", ".join(samples), flush=True)
-        print("尝试拉取股票名称...", flush=True)
-
-        preliminary = [(code, code) for code in sorted(code_set)]
-        name_map = load_name_map(preliminary)
-
-        rows = []
-        for code in sorted(code_set):
-            name = name_map.get(code, code)
-            if name and is_st(name):
-                continue
-            rows.append((code, name))
-
-        os.makedirs(os.path.dirname(UNIVERSE_FILE), exist_ok=True)
-        pd.DataFrame(rows, columns=["code", "name"]).to_csv(
-            UNIVERSE_FILE,
-            index=False,
-            encoding="utf-8-sig"
-        )
-
-        LAST_UNIVERSE_UPDATE = time.time()
-        print("day 文件股票数:", len(rows), flush=True)
-        if name_map:
-            print(
-                f"已匹配名称: {sum(name != code for code, name in rows)} 只",
-                flush=True
-            )
-        return rows
-
-    if not force and os.path.exists(UNIVERSE_FILE):
-        if time.time() - os.path.getmtime(UNIVERSE_FILE) < UNIVERSE_REFRESH_SEC:
-            df = pd.read_csv(UNIVERSE_FILE, dtype={"code": str})
-            LAST_UNIVERSE_UPDATE = time.time()
-            return [
-                (str(r.code).zfill(6), str(r.name))
-                for r in df.itertuples()
-            ]
-
-    print("扫描通达信本地 day 文件...", flush=True)
-    code_set = set()
-
-    if TDX_DIR and os.path.isdir(TDX_DIR):
-        for market in ("sh", "sz"):
-            pattern = os.path.join(tdx_lday_dir(market), "*.day")
-            for path in glob.glob(pattern):
-                code = extract_stock_code(path)
-                if is_main_board(code):
-                    code_set.add(code)
-
-    print("本地符合条件代码数:", len(code_set), flush=True)
-
-    if not code_set and not os.path.isdir(TDX_DIR) and ALLOW_ONLINE_DAILY:
-        print("未发现通达信本地文件，改用在线股票列表...", flush=True)
-        try:
-            import akshare as ak
-            spot = ak.stock_zh_a_spot_em()
-            if spot is not None and not spot.empty:
-                for code in spot["代码"].astype(str).str.zfill(6):
-                    if is_main_board(code):
-                        code_set.add(code)
-        except Exception as e:
-            print("在线股票列表获取失败，改用指定代码:", e, flush=True)
-
-        if not code_set:
-            code_set = set(TEST_CODES)
-
-    if not code_set:
-        return []
-
-    print("尝试拉取股票名称...", flush=True)
-    name_map = load_name_map()
-
+    每条记录 32 字节：
+    date, open, high, low, close, amount, volume, reserved
+    """
     rows = []
-    for code in sorted(code_set):
-        name = name_map.get(code, code)
-        if is_st(name):
-            continue
-        rows.append((code, name))
 
-    out = pd.DataFrame(rows, columns=["code", "name"])
-    out.to_csv(UNIVERSE_FILE, index=False, encoding="utf-8-sig")
-    LAST_UNIVERSE_UPDATE = time.time()
-    print("股票列表数量:", len(out), flush=True)
-    return rows
+    try:
+        with open(file_path, "rb") as f:
+            data = f.read()
 
+        for i in range(0, len(data) - 31, 32):
+            block = data[i:i + 32]
 
-# ===================== 财务、流通股本 =====================
-def latest_financial_report_dates():
-    today = datetime.now()
-    year = today.year
-    quarter_end = [
-        (3, 31, "0331"),
-        (6, 30, "0630"),
-        (9, 30, "0930"),
-        (12, 31, "1231"),
-    ]
-    candidates = []
-    for y in (year, year - 1, year - 2):
-        for m, d, suffix in quarter_end:
-            try:
-                if datetime(y, m, d) <= today:
-                    candidates.append(f"{y}{suffix}")
-            except ValueError:
-                pass
-    return list(dict.fromkeys(candidates))
+            date_int = struct.unpack("<I", block[0:4])[0]
+            open_p = struct.unpack("<I", block[4:8])[0] / 100.0
+            high_p = struct.unpack("<I", block[8:12])[0] / 100.0
+            low_p = struct.unpack("<I", block[12:16])[0] / 100.0
+            close_p = struct.unpack("<I", block[16:20])[0] / 100.0
+            amount = struct.unpack("<f", block[20:24])[0]
+            volume = struct.unpack("<I", block[24:28])[0]
 
+            date_str = str(date_int)
 
-def fetch_financial_eastmoney_direct():
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Referer": "https://data.eastmoney.com/bbsj/yjbb.html",
-    }
+            if len(date_str) != 8:
+                continue
 
-    for report_date in latest_financial_report_dates():
-        report_date_fmt = (
-            f"{report_date[:4]}-{report_date[4:6]}-{report_date[6:]}"
-        )
-        rows = []
-        page = 1
-        total_pages = 1
-
-        while page <= total_pages:
-            url = (
-                "https://datacenter-web.eastmoney.com/api/data/v1/get"
-                "?sortColumns=UPDATE_DATE,SECURITY_CODE&sortTypes=-1,-1"
-                "&reportName=RPT_LICO_FN_CPD&columns=ALL"
-                f"&filter=(REPORTDATE%3D%27{report_date_fmt}%27)"
-                f"&pageNumber={page}&pageSize=500&source=WEB&client=WEB"
-            )
-            try:
-                resp = requests.get(url, headers=headers, timeout=15)
-                js = resp.json()
-                result = js.get("result")
-                data = result.get("data") if isinstance(result, dict) else None
-                if not data:
-                    break
-
-                total_pages = int(result.get("pages") or page)
-                rows.extend(data)
-                page += 1
-                time.sleep(0.05)
-            except Exception as e:
-                print(
-                    f"东方财富报告期 {report_date} 第 {page} 页失败: {e}",
-                    flush=True
-                )
-                break
+            rows.append({
+                "date": date_str,
+                "open": open_p,
+                "high": high_p,
+                "low": low_p,
+                "close": close_p,
+                "amount": amount,
+                "volume": volume,
+            })
 
         if not rows:
-            continue
+            return pd.DataFrame()
 
         df = pd.DataFrame(rows)
-        code_col = next(
-            (x for x in df.columns if x in ("SECURITY_CODE", "股票代码")),
-            None
-        )
-        profit_col = next(
-            (
-                x for x in df.columns
-                if x in ("PARENT_NETPROFIT", "净利润-净利润", "归母净利润")
-            ),
-            None
-        )
-        bvps_col = next(
-            (x for x in df.columns if x in ("BPS", "每股净资产")),
-            None
-        )
-        equity_col = next(
-            (
-                x for x in df.columns
-                if x in ("TOTAL_PARENT_EQUITY", "归母净资产")
-            ),
-            None
-        )
-        debt_col = next(
-            (x for x in df.columns if x in ("DEBT_ASSET_RATIO", "资产负债率")),
-            None
-        )
-
-        if not code_col or not profit_col:
-            continue
-
-        out = pd.DataFrame({
-            "code": df[code_col].astype(str).str.extract(r"(\d{6})")[0].str.zfill(6),
-            "report_date": report_date,
-            "net_profit": pd.to_numeric(df[profit_col], errors="coerce"),
-            "equity": pd.to_numeric(df[equity_col], errors="coerce") if equity_col else np.nan,
-            "bps": pd.to_numeric(df[bvps_col], errors="coerce") if bvps_col else np.nan,
-            "debt_ratio": pd.to_numeric(df[debt_col], errors="coerce") if debt_col else np.nan,
-        })
-
-        out = out.dropna(subset=["code"]).drop_duplicates("code", keep="last")
-        if not out.empty:
-            return out, report_date
-
-    return pd.DataFrame(columns=[
-        "code", "report_date", "net_profit", "equity", "bps", "debt_ratio"
-    ]), None
-
-
-def enrich_debt_ratio(df: pd.DataFrame, universe=None, limit=200):
-    if df.empty:
+        df["date"] = pd.to_datetime(df["date"], format="%Y%m%d")
+        df = df.drop_duplicates(subset=["date"])
+        df = df.sort_values("date").reset_index(drop=True)
         return df
 
-    pool = set()
-    if universe:
-        pool = {str(code).zfill(6) for code, _ in universe}
-        candidates = df[
-            df["code"].isin(pool) & df["debt_ratio"].isna()
-        ]["code"].tolist()
-    else:
-        candidates = df[df["debt_ratio"].isna()]["code"].tolist()
-
-    candidates = list(dict.fromkeys(candidates))[:limit]
-    if not candidates:
-        return df
-
-    print(
-        f"尝试补全 {len(candidates)} 只股票的资产负债率"
-        f"（仅当前股票池前 {limit} 只）...",
-        flush=True
-    )
-
-    debt_map = {}
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Referer": "https://emweb.securities.eastmoney.com/",
-    }
-    report_dates = latest_financial_report_dates()
-
-    for code in candidates:
-        try:
-            latest = None
-            for report_date in report_dates:
-                report_date_fmt = (
-                    f"{report_date[:4]}-{report_date[4:6]}-{report_date[6:]}"
-                )
-                url = (
-                    "https://datacenter.eastmoney.com/securities/api/data/v1/get"
-                    "?reportName=RPT_DMSK_FN_BALANCE&columns=ALL"
-                    f"&filter=(SECURITY_CODE%3D%22{code}%22)"
-                    f"(REPORT_DATE%3D%27{report_date_fmt}%27)"
-                    "&pageNumber=1&pageSize=1&source=HSF10&client=PC"
-                )
-                js = requests.get(url, headers=headers, timeout=10).json()
-                data = (js.get("result") or {}).get("data") or []
-                if data:
-                    latest = data[0]
-                    break
-
-            if latest is None:
-                continue
-
-            total_liab = safe_float(latest.get("TOTAL_LIABILITIES"))
-            total_assets = safe_float(latest.get("TOTAL_ASSETS"))
-            if total_assets > 0:
-                debt_map[code] = total_liab / total_assets * 100.0
-
-            time.sleep(0.03)
-        except Exception:
-            continue
-
-    if debt_map:
-        df["debt_ratio"] = df["code"].map(
-            lambda x: debt_map.get(x, np.nan)
-        ).fillna(df["debt_ratio"])
-
-    return df
-
-
-def refresh_financial(force=False, universe=None):
-    global LAST_FINANCIAL_UPDATE
-
-    if not force and os.path.exists(FINANCIAL_FILE):
-        if time.time() - os.path.getmtime(FINANCIAL_FILE) < FINANCIAL_REFRESH_SEC:
-            return pd.read_csv(FINANCIAL_FILE, dtype={"code": str})
-
-    print("刷新财务数据...", flush=True)
-
-    try:
-        out, report_date = fetch_financial_eastmoney_direct()
-        if not out.empty:
-            out = enrich_debt_ratio(out, universe=universe)
-            out.to_csv(FINANCIAL_FILE, index=False, encoding="utf-8-sig")
-            LAST_FINANCIAL_UPDATE = time.time()
-            print(
-                f"财务数据数量: {len(out)}，报告期: {report_date}",
-                flush=True
-            )
-            return out
-    except Exception as e:
-        print("东方财富财务接口失败:", e, flush=True)
-
-    if ak is not None:
-        for report_date in latest_financial_report_dates():
-            try:
-                df = ak.stock_yjbb_em(date=report_date)
-                if df is None or df.empty:
-                    continue
-
-                code_col = "股票代码" if "股票代码" in df.columns else None
-                profit_col = next(
-                    (
-                        x for x in df.columns
-                        if "净利润" in str(x) and "同比" not in str(x)
-                    ),
-                    None
-                )
-                bvps_col = "每股净资产" if "每股净资产" in df.columns else None
-
-                if not code_col or not profit_col:
-                    continue
-
-                out = pd.DataFrame({
-                    "code": df[code_col].astype(str).str.extract(r"(\d{6})")[0].str.zfill(6),
-                    "report_date": report_date,
-                    "net_profit": pd.to_numeric(df[profit_col], errors="coerce"),
-                    "equity": np.nan,
-                    "bps": pd.to_numeric(df[bvps_col], errors="coerce") if bvps_col else np.nan,
-                    "debt_ratio": np.nan,
-                })
-                out = out.dropna(subset=["code"]).drop_duplicates("code", keep="last")
-                out = enrich_debt_ratio(out, universe=universe)
-                out.to_csv(FINANCIAL_FILE, index=False, encoding="utf-8-sig")
-                LAST_FINANCIAL_UPDATE = time.time()
-                print(
-                    f"财务数据数量: {len(out)}，报告期: {report_date}",
-                    flush=True
-                )
-                return out
-            except Exception as e:
-                print(f"akshare 报告期 {report_date} 失败: {e}", flush=True)
-                continue
-
-    print("财务数据刷新失败，本轮将跳过财务过滤", flush=True)
-    if os.path.exists(FINANCIAL_FILE):
-        return pd.read_csv(FINANCIAL_FILE, dtype={"code": str})
-
-    return pd.DataFrame(columns=[
-        "code", "report_date", "net_profit", "equity", "bps", "debt_ratio"
-    ])
-
-
-def refresh_float_share(force=False):
-    global LAST_FLOAT_UPDATE
-
-    if not force and os.path.exists(FLOAT_SHARE_FILE):
-        if time.time() - os.path.getmtime(FLOAT_SHARE_FILE) < FLOAT_REFRESH_SEC:
-            return pd.read_csv(FLOAT_SHARE_FILE, dtype={"code": str})
-
-    print("刷新流通股本/换手率数据...", flush=True)
-    rows = []
-
-    try:
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Referer": "https://quote.eastmoney.com/"
-        }
-        for page in range(1, 15):
-            url = (
-                "https://push2.eastmoney.com/api/qt/clist/get"
-                f"?pn={page}&pz=500&po=1&np=1&fltt=2&invt=2&fid=f3"
-                "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
-                "&fields=f12,f8,f21,f117"
-            )
-            js = requests.get(url, headers=headers, timeout=10).json()
-            data = js.get("data") or {}
-            diff = data.get("diff") or []
-            if isinstance(diff, dict):
-                diff = list(diff.values())
-            if not diff:
-                break
-
-            for item in diff:
-                code = str(item.get("f12", "")).zfill(6)
-                rows.append({
-                    "code": code,
-                    "turnover": safe_float(item.get("f8")),
-                    "float_mv": safe_float(item.get("f21")),
-                    "total_mv": safe_float(item.get("f117")),
-                })
-
-            time.sleep(0.05)
-
-        out = pd.DataFrame(rows)
-        out.to_csv(FLOAT_SHARE_FILE, index=False, encoding="utf-8-sig")
-        LAST_FLOAT_UPDATE = time.time()
-        print("流通信息数量:", len(out), flush=True)
-        return out
-    except Exception as e:
-        print("流通股本刷新失败，换手率过滤跳过:", e, flush=True)
-        if os.path.exists(FLOAT_SHARE_FILE):
-            return pd.read_csv(FLOAT_SHARE_FILE, dtype={"code": str})
-        return pd.DataFrame(columns=[
-            "code", "turnover", "float_mv", "total_mv"
-        ])
-
-
-# ===================== 实时行情 =====================
-def fetch_quotes_tencent(universe):
-    out = {}
-    try:
-        symbols = []
-        for code, _ in universe:
-            prefix = "sh" if code.startswith(("6", "9")) else "sz"
-            symbols.append(prefix + code)
-
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Referer": "https://gu.qq.com/"
-        }
-
-        for i in range(0, len(symbols), 80):
-            chunk = symbols[i:i + 80]
-            url = "https://qt.gtimg.cn/q=" + ",".join(chunk)
-            r = requests.get(url, headers=headers, timeout=10)
-            r.encoding = "gbk"
-
-            for line in r.text.strip().split(";"):
-                line = line.strip()
-                if '="' not in line:
-                    continue
-
-                left, right = line.split('="', 1)
-                symbol = left.split("_")[-1]
-                code = symbol[-6:]
-                parts = right.split('"', 1)[0].split("~")
-
-                if len(parts) < 39:
-                    continue
-
-                try:
-                    price = float(parts[3])
-                    if price <= 0:
-                        continue
-
-                    out[code] = {
-                        "name": parts[1].strip(),
-                        "price": price,
-                        "open": float(parts[5]) or price,
-                        "high": float(parts[33]) or price,
-                        "low": float(parts[34]) or price,
-                        "vol": float(parts[6]) * 100.0,
-                        "turnover": safe_float(parts[38]),
-                        "float_mv": (
-                            safe_float(parts[44]) * 1e8
-                            if len(parts) > 44 else np.nan
-                        ),
-                    }
-                except Exception:
-                    continue
-
-            time.sleep(0.03)
-    except Exception as e:
-        print("腾讯实时行情失败:", e, flush=True)
-
-    return out
-
-
-def fetch_quotes_sina(universe):
-    out = {}
-    try:
-        symbols = []
-        for code, _ in universe:
-            prefix = "sh" if code.startswith(("6", "9")) else "sz"
-            symbols.append(prefix + code)
-
-        headers = {"Referer": "https://finance.sina.com.cn"}
-
-        for i in range(0, len(symbols), 80):
-            chunk = symbols[i:i + 80]
-            url = "https://hq.sinajs.cn/list=" + ",".join(chunk)
-            r = requests.get(url, headers=headers, timeout=10)
-            r.encoding = "gbk"
-
-            for line in r.text.strip().split("\n"):
-                if '="' not in line:
-                    continue
-
-                left, right = line.split('="', 1)
-                symbol = left.split("_")[-1]
-                code = symbol[-6:]
-                parts = right.split('"', 1)[0].split(",")
-
-                if len(parts) < 32:
-                    continue
-
-                try:
-                    price = float(parts[3]) or float(parts[2])
-                    if price <= 0:
-                        continue
-
-                    out[code] = {
-                        "name": parts[0].strip(),
-                        "price": price,
-                        "open": float(parts[1]) or price,
-                        "high": float(parts[4]) or price,
-                        "low": float(parts[5]) or price,
-                        "vol": float(parts[8]),
-                        "turnover": np.nan,
-                        "float_mv": np.nan,
-                    }
-                except Exception:
-                    continue
-
-            time.sleep(0.03)
-    except Exception as e:
-        print("新浪实时行情失败:", e, flush=True)
-
-    return out
-
-
-def fetch_quotes_eastmoney(universe):
-    out = {}
-    try:
-        wanted = {code for code, _ in universe}
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Referer": "https://quote.eastmoney.com/"
-        }
-
-        for page in range(1, 15):
-            url = (
-                "https://push2.eastmoney.com/api/qt/clist/get"
-                f"?pn={page}&pz=500&po=1&np=1&fltt=2&invt=2&fid=f3"
-                "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
-                "&fields=f12,f14,f2,f17,f15,f16,f5,f8,f21"
-            )
-            js = requests.get(url, headers=headers, timeout=10).json()
-            data = js.get("data") or {}
-            diff = data.get("diff") or []
-            if isinstance(diff, dict):
-                diff = list(diff.values())
-            if not diff:
-                break
-
-            for item in diff:
-                code = str(item.get("f12", "")).zfill(6)
-                if code not in wanted:
-                    continue
-
-                try:
-                    price = float(item.get("f2") or 0)
-                    if price <= 0:
-                        continue
-
-                    out[code] = {
-                        "name": str(item.get("f14") or "").strip(),
-                        "price": price,
-                        "open": float(item.get("f17") or price),
-                        "high": float(item.get("f15") or price),
-                        "low": float(item.get("f16") or price),
-                        "vol": float(item.get("f5") or 0) * 100.0,
-                        "turnover": safe_float(item.get("f8")),
-                        "float_mv": safe_float(item.get("f21")),
-                    }
-                except Exception:
-                    continue
-
-            page += 1
-            time.sleep(0.05)
-    except Exception as e:
-        print("东方财富实时行情失败:", e, flush=True)
-
-    return out
-
-
-def merge_today(df, q):
-    if df is None or not q:
-        return df
-
-    today = pd.Timestamp(datetime.now().date())
-    price = q.get("price", 0) or 0
-    if price <= 0:
-        return df
-
-    open_ = q.get("open", 0) or price
-    high = q.get("high", 0) or price
-    low = q.get("low", 0) or price
-    vol = q.get("vol", 0) or 0
-
-    if len(df) and df["date"].iloc[-1].normalize() == today:
-        idx = df.index[-1]
-        df.loc[idx, "open"] = open_
-        df.loc[idx, "high"] = max(high, price)
-        df.loc[idx, "low"] = min(low, price)
-        df.loc[idx, "close"] = price
-        df.loc[idx, "volume"] = vol
-    else:
-        df = pd.concat([df, pd.DataFrame([{
-            "date": today,
-            "open": open_,
-            "high": high,
-            "low": low,
-            "close": price,
-            "volume": vol,
-        }])], ignore_index=True)
-
-    return df
-
-
-# ===================== 指标计算 =====================
-def tdx_sma(s: pd.Series, n: int, m: int, init_value=None):
-    x = pd.to_numeric(s, errors="coerce")
-    out = pd.Series(np.nan, index=s.index, dtype=float)
-    started = False
-    y = 0.0
-
-    for i, value in enumerate(x):
-        if pd.isna(value) or not np.isfinite(value):
-            continue
-
-        if not started:
-            y = float(value) if init_value is None else float(init_value)
-            started = True
-        else:
-            y = (m * float(value) + (n - m) * y) / n
-
-        out.iloc[i] = y
-
-    return out
-
-
-def calc_indicators(df: pd.DataFrame):
-    c = df["close"].astype(float)
-    o = df["open"].astype(float)
-    h = df["high"].astype(float)
-    l = df["low"].astype(float)
-    v = df["volume"].astype(float)
-
-    ma5 = c.rolling(5, min_periods=5).mean()
-    ma10 = c.rolling(10, min_periods=10).mean()
-    ma20 = c.rolling(20, min_periods=20).mean()
-    ma30 = c.rolling(30, min_periods=30).mean()
-    ma60 = c.rolling(60, min_periods=60).mean()
-
-    low9 = l.rolling(KDJ_N, min_periods=KDJ_N).min()
-    high9 = h.rolling(KDJ_N, min_periods=KDJ_N).max()
-
-    rsv = pd.Series(np.nan, index=df.index, dtype=float)
-    valid_range = high9.notna() & ((high9 - low9) > 0)
-    rsv.loc[valid_range] = (
-        (c - low9) / (high9 - low9) * 100
-    ).loc[valid_range]
-    rsv.loc[high9.notna() & (high9 == low9)] = 0.0
-    rsv = rsv.clip(lower=0, upper=100)
-
-    k = tdx_sma(rsv, KDJ_M1, 1)
-    d = tdx_sma(k, KDJ_M2, 1)
-    j = 3 * k - 2 * d
-
-    v5 = v.rolling(VOL_MA_SHORT, min_periods=VOL_MA_SHORT).mean()
-    v20 = v.rolling(VOL_MA_LONG, min_periods=VOL_MA_LONG).mean()
-
-    return {
-        "c": c, "o": o, "h": h, "l": l, "v": v,
-        "ma5": ma5, "ma10": ma10, "ma20": ma20,
-        "ma30": ma30, "ma60": ma60,
-        "k": k, "d": d, "j": j,
-        "v5": v5, "v20": v20,
-    }
-
-
-def evaluate_conditions(
-    df: pd.DataFrame,
-    name: str,
-    code: str,
-    financial_row=None,
-    float_row=None,
-    turnover_override=None
-):
-    if df is None or len(df) < 80:
-        return None, {}
-
-    ind = calc_indicators(df)
-    c, o, h, l, v = (ind[x] for x in ("c", "o", "h", "l", "v"))
-    ma5, ma10, ma20, ma30, ma60 = (
-        ind[x] for x in ("ma5", "ma10", "ma20", "ma30", "ma60")
-    )
-    k, d, j, v5, v20 = (ind[x] for x in ("k", "d", "j", "v5", "v20"))
-
-    non_st = pd.Series(not is_st(name), index=df.index)
-
-    change = c / c.shift(1)
-    min_change = change.rolling(
-        FLASH_CRASH_DAYS, min_periods=FLASH_CRASH_DAYS
-    ).min()
-    no_flash = (
-        (c > MIN_PRICE)
-        & (v > 0)
-        & (min_change >= FLASH_CRASH_LIMIT)
-    )
-
-    if ENABLE_FINANCIAL_FILTER:
-        financial_dict = (
-            financial_row
-            if isinstance(financial_row, dict)
-            else None
-        )
-        if financial_dict is None and financial_row is not None:
-            try:
-                financial_dict = financial_row.to_dict()
-            except Exception:
-                financial_dict = {}
-
-        if financial_dict:
-            profit = safe_float(financial_dict.get("net_profit"))
-            equity = safe_float(financial_dict.get("equity"))
-            bps = safe_float(financial_dict.get("bps"))
-            debt = safe_float(financial_dict.get("debt_ratio"))
-
-            equity_positive = (
-                equity > 0
-                or (pd.isna(equity) and bps > 0)
-            )
-            financial_ok = (
-                profit > 0
-                and equity_positive
-                and (pd.isna(debt) or debt < 80)
-            )
-        else:
-            financial_ok = True
-    else:
-        financial_ok = True
-
-    trend = (
-        (ma20 > ma30)
-        & (ma30 > ma60)
-        & (ma20 > ma20.shift(1))
-        & (ma30 > ma30.shift(1))
-    )
-
-    bull = (
-        (ma5 >= ma10 * 0.995)
-        & (ma10 >= ma20 * 0.995)
-        & (ma20 > ma30)
-    )
-
-    ma_max = pd.concat([ma5, ma10, ma20], axis=1).max(axis=1)
-    ma_min = pd.concat([ma5, ma10, ma20], axis=1).min(axis=1)
-    compact = ma_max / ma_min < 1.05
-
-    divergence = (
-        (c > ma5)
-        & (ma5 > ma5.shift(1))
-        & (ma10 > ma10.shift(1))
-        & (compact | (ma5 > ma10))
-    )
-
-    pullback_20 = (
-        (l <= ma20 * (1 + (PULLBACK_HIGH - 1)))
-        & (l >= ma20 * PULLBACK_LOW)
-    )
-    pullback_30 = (
-        (l <= ma30 * (1 + (PULLBACK_HIGH - 1)))
-        & (l >= ma30 * PULLBACK_LOW)
-    )
-    pullback = (
-        (pullback_20 | pullback_30)
-        .rolling(PULLBACK_DAYS, min_periods=1)
-        .max()
-        .fillna(0)
-        .astype(bool)
-    )
-
-    stabilize = (
-        (c > o)
-        & (c / c.shift(1) > 1.015)
-        & (c > ma5)
-        & (c > ma10)
-        & (c > ma20)
-    )
-
-    bias = (c - ma20) / ma20
-    bias_ok = (bias < 0.10) & (bias > 0)
-
-    volume_ok = (
-        (v > v5 * VOL_LOW_RATIO)
-        & (v < v20 * VOL_HIGH_RATIO)
-        & (v / v.shift(1) > VOL_RISE_RATIO)
-    )
-
-    if ENABLE_TURNOVER_FILTER:
-        if turnover_override is not None and not pd.isna(turnover_override):
-            turnover_series = pd.Series(
-                turnover_override,
-                index=df.index
-            )
-        elif float_row is not None:
-            float_dict = (
-                float_row
-                if isinstance(float_row, dict)
-                else None
-            )
-            if float_dict is None:
-                try:
-                    float_dict = float_row.to_dict()
-                except Exception:
-                    float_dict = {}
-
-            turnover = safe_float(float_dict.get("turnover"))
-            float_mv = safe_float(float_dict.get("float_mv"))
-
-            if not pd.isna(turnover) and turnover > 0:
-                turnover_series = pd.Series(np.nan, index=df.index)
-                turnover_series.iloc[-1] = turnover
-            elif not pd.isna(float_mv) and float_mv > 0:
-                float_share = float_mv / c.iloc[-1]
-                turnover_series = v / float_share * 100
-            else:
-                turnover_series = pd.Series(np.nan, index=df.index)
-        else:
-            turnover_series = pd.Series(np.nan, index=df.index)
-
-        turnover_ok = turnover_series.isna() | (turnover_series < 8)
-    else:
-        turnover_series = pd.Series(np.nan, index=df.index)
-        turnover_ok = pd.Series(True, index=df.index)
-
-    kdj_ok = (
-        (k > d)
-        & (j > j.shift(1))
-        & (k > KDJ_K_MIN)
-        & (k < KDJ_K_MAX)
-    )
-
-    condition = (
-        non_st
-        & no_flash
-        & trend
-        & bull
-        & divergence
-        & pullback
-        & stabilize
-        & bias_ok
-        & volume_ok
-        & turnover_ok
-        & kdj_ok
-    )
-
-    last_i = len(df) - 1
-    checks = {
-        "非ST": bool(non_st.iloc[last_i]),
-        "无闪崩/价格": bool(no_flash.iloc[last_i]),
-        "财务": bool(financial_ok),
-        "趋势": bool(trend.iloc[last_i]),
-        "多头": bool(bull.iloc[last_i]),
-        "发散/紧凑": bool(divergence.iloc[last_i]),
-        "回踩": bool(pullback.iloc[last_i]),
-        "企稳": bool(stabilize.iloc[last_i]),
-        "乖离": bool(bias_ok.iloc[last_i]),
-        "量能": bool(volume_ok.iloc[last_i]),
-        "换手": bool(turnover_ok.iloc[last_i]),
-        "KDJ": bool(kdj_ok.iloc[last_i]),
-    }
-
-    detail = {
-        "close": float(c.iloc[-1]),
-        "ma5": safe_float(ma5.iloc[-1]),
-        "ma10": safe_float(ma10.iloc[-1]),
-        "ma20": safe_float(ma20.iloc[-1]),
-        "ma30": safe_float(ma30.iloc[-1]),
-        "ma60": safe_float(ma60.iloc[-1]),
-        "k": safe_float(k.iloc[-1]),
-        "d": safe_float(d.iloc[-1]),
-        "j": safe_float(j.iloc[-1]),
-        "v": safe_float(v.iloc[-1]),
-        "v5": safe_float(v5.iloc[-1]),
-        "v20": safe_float(v20.iloc[-1]),
-        "bias": safe_float(bias.iloc[-1]) * 100,
-        "turnover": (
-            safe_float(turnover_series.iloc[-1])
-            if ENABLE_TURNOVER_FILTER else np.nan
-        ),
-        "checks": checks,
-        "missing": [
-            name for name, ok in checks.items() if not ok
-        ],
-    }
-
-    return condition, detail
-
-
-def apply_filter(condition: pd.Series, cooldown=SIGNAL_COOLDOWN_BARS):
-    out = pd.Series(False, index=condition.index)
-    last = -10**9
-
-    for i in range(len(condition)):
-        if bool(condition.iloc[i]) and i - last >= cooldown:
-            out.iloc[i] = True
-            last = i
-
-    return out
-
-
-def detect_signal(
-    df,
-    code,
-    name,
-    financial_row=None,
-    float_row=None,
-    turnover_override=None,
-    force=None
-):
-    if force in ("买", "候选"):
-        last_date = df["date"].iloc[-1].strftime("%Y-%m-%d")
-        price = float(df["close"].iloc[-1])
-        return force, last_date, price, {
-            "checks": {},
-            "missing": [],
-            "close": price,
-            "ma5": np.nan,
-            "ma10": np.nan,
-            "ma20": np.nan,
-            "ma30": np.nan,
-            "ma60": np.nan,
-            "k": np.nan,
-            "d": np.nan,
-            "j": np.nan,
-            "turnover": np.nan,
-            "bias": np.nan,
-        }
-
-    condition, detail = evaluate_conditions(
-        df,
-        name,
-        code,
-        financial_row,
-        float_row,
-        turnover_override
-    )
-    if condition is None:
-        return None
-
-    filtered = apply_filter(condition)
-    if not bool(filtered.iloc[-1]):
-        return None
-
-    last_date = df["date"].iloc[-1].strftime("%Y-%m-%d")
-    return "买", last_date, detail["close"], detail
-
-
-# ===================== 提醒 =====================
-def send_dingtalk(msg):
-    if not WEBHOOK or "替换为你的access_token" in WEBHOOK:
-        print("未配置钉钉 PUSH_URL/WEBHOOK，跳过钉钉推送", flush=True)
-        return False
-
-    try:
-        headers = {"Content-Type": "application/json; charset=utf-8"}
-
-        if (
-            PUSH_TYPE in ("dingtalk", "dd", "oapi")
-            or "oapi.dingtalk.com" in WEBHOOK
-        ):
-            payload = {
-                "msgtype": "text",
-                "text": {"content": msg},
-            }
-        else:
-            payload = {
-                "type": "dingtalk",
-                "title": STRATEGY_TAG,
-                "content": msg,
-                "text": msg,
-            }
-
-        resp = requests.post(
-            WEBHOOK,
-            headers=headers,
-            json=payload,
-            timeout=10
-        )
-
-        try:
-            result = resp.json()
-        except Exception:
-            result = {
-                "status_code": resp.status_code,
-                "text": resp.text[:300],
-            }
-
-        errcode = result.get("errcode", 0) if isinstance(result, dict) else 0
-        if resp.status_code != 200 or errcode not in (0, None):
-            print(
-                f"钉钉发送失败：HTTP {resp.status_code}，返回 {result}",
-                flush=True
-            )
-            return False
-
-        print("钉钉消息已发送", flush=True)
-        return True
-    except Exception as e:
-        print("钉钉发送失败:", e, flush=True)
-        return False
-
-
-def popup_and_sound(title, msg):
-    print(f"[{title}] {msg}", flush=True)
-
-    try:
-        if winsound is not None:
-            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
-    except Exception:
-        pass
-
-    def show():
-        try:
-            ctypes.windll.user32.MessageBoxW(
-                0, msg, title, 0x1000
-            )
-        except Exception:
-            pass
-
-    threading.Thread(target=show, daemon=True).start()
-
-
-def notify(title, msg, send_ding=True, popup=True):
-    """统一推送入口，避免弹窗和钉钉重复发送。"""
-    print(msg, flush=True)
-
-    if popup:
-        popup_and_sound(title, msg)
-
-    if send_ding:
-        send_dingtalk(msg)
-
-
-def signal_message(
-    code,
-    name,
-    sig,
-    trigger_date,
-    price,
-    detail
-):
-    if sig == "候选":
-        title = f"【{STRATEGY_TAG}】盘中候选"
-        emoji = "🟡"
-    else:
-        title = f"【{STRATEGY_TAG}】买入信号"
-        emoji = "🔴"
-
-    display_name = str(name or "").strip()
-    if not display_name or display_name == code:
-        display_name = "未知名称"
-
-    lines = [
-        f"{emoji} {title}：{code} {display_name}",
-        f"触发策略：{STRATEGY_TAG}",
-        f"信号日期：{trigger_date}",
-        f"现价：{price:.2f}",
+    except Exception as exc:
+        print(f"[日线读取失败] {file_path}：{exc}", flush=True)
+        return pd.DataFrame()
+
+
+def find_day_file(code):
+    code = normalize_code(code)
+    prefix = code[:2]
+    digits = code[2:]
+
+    candidates = [
+        os.path.join(TDX_DIR, prefix, "lday", f"{prefix}{digits}.day"),
+        os.path.join(TDX_DIR, "vipdoc", prefix, "lday", f"{prefix}{digits}.day"),
+        os.path.join(TDX_DIR, "sh", "lday", f"sh{digits}.day"),
+        os.path.join(TDX_DIR, "sz", "lday", f"sz{digits}.day"),
     ]
 
-    if detail:
-        if not pd.isna(detail.get("ma20")):
-            lines.append(
-                "MA5/10/20/30/60："
-                f"{detail['ma5']:.2f}/{detail['ma10']:.2f}/"
-                f"{detail['ma20']:.2f}/{detail['ma30']:.2f}/"
-                f"{detail['ma60']:.2f}"
-            )
+    for path in candidates:
+        if os.path.exists(path):
+            return path
 
-        if not pd.isna(detail.get("k")):
-            lines.append(
-                f"KDJ：K={detail['k']:.1f} "
-                f"D={detail['d']:.1f} J={detail['j']:.1f}"
-            )
-
-        if not pd.isna(detail.get("bias")):
-            lines.append(f"MA20乖离：{detail['bias']:.2f}%")
-
-        if not pd.isna(detail.get("turnover")):
-            lines.append(f"换手率：{detail['turnover']:.2f}%")
-
-        if detail.get("missing"):
-            lines.append("未满足：" + "、".join(detail["missing"]))
-
-    return title, "\n".join(lines)
+    return None
 
 
-def write_formal_log(
-    code,
-    name,
-    trigger_date,
-    price,
-    detail
-):
-    header = (
-        "触发时间 | 策略 | 代码 | 名称 | 信号 | 信号日期 | 价格 | "
-        "MA5 | MA10 | MA20 | MA30 | MA60 | K | D | J | "
-        "乖离% | 换手% | 未满足条件\n"
-    )
+def scan_day_files():
+    """扫描通达信目录中的全部 .day 文件。"""
+    result = {}
 
-    if not os.path.exists(SIGNAL_LOG) or os.path.getsize(SIGNAL_LOG) == 0:
-        log_line(SIGNAL_LOG, header.rstrip())
+    patterns = [
+        os.path.join(TDX_DIR, "sh", "lday", "*.day"),
+        os.path.join(TDX_DIR, "sz", "lday", "*.day"),
+        os.path.join(TDX_DIR, "bj", "lday", "*.day"),
+        os.path.join(TDX_DIR, "vipdoc", "sh", "lday", "*.day"),
+        os.path.join(TDX_DIR, "vipdoc", "sz", "lday", "*.day"),
+        os.path.join(TDX_DIR, "vipdoc", "bj", "lday", "*.day"),
+    ]
 
-    def f(x):
-        return "" if x is None or pd.isna(x) else f"{x:.4f}"
+    files = []
+    for pattern in patterns:
+        files.extend(glob.glob(pattern))
 
-    row = " | ".join([
-        now_text(),
-        STRATEGY_TAG,
-        code,
-        name,
-        "买入",
-        trigger_date,
-        f"{price:.2f}",
-        f(detail.get("ma5")),
-        f(detail.get("ma10")),
-        f(detail.get("ma20")),
-        f(detail.get("ma30")),
-        f(detail.get("ma60")),
-        f(detail.get("k")),
-        f(detail.get("d")),
-        f(detail.get("j")),
-        f(detail.get("bias")),
-        f(detail.get("turnover")),
-        ",".join(detail.get("missing", [])),
-    ])
-    log_line(SIGNAL_LOG, row)
+    for file_path in files:
+        name = os.path.basename(file_path).lower()
+        if len(name) < 9 or not name.endswith(".day"):
+            continue
+
+        code = name[:-4]
+        if code[:2] not in {"sh", "sz", "bj"}:
+            continue
+
+        result[code] = file_path
+
+    return result
 
 
-def write_candidate_log(
-    code,
-    name,
-    trigger_date,
-    price,
-    detail
-):
-    header = (
-        "时间 | 策略 | 代码 | 名称 | 日期 | 价格 | 未满足/状态\n"
-    )
+# ============================================================
+# 在线日线兜底
+# ============================================================
 
-    if not os.path.exists(CANDIDATE_LOG) or os.path.getsize(CANDIDATE_LOG) == 0:
-        log_line(CANDIDATE_LOG, header.rstrip())
+def fetch_online_daily(code, count=120):
+    """
+    从东方财富获取前复权日线。
 
-    log_line(
-        CANDIDATE_LOG,
-        f"{now_text()} | {STRATEGY_TAG} | {code} | {name} | "
-        f"{trigger_date} | {price:.2f} | "
-        + ",".join(detail.get("missing", []))
-    )
+    注意：
+    - 本地通达信通常是不复权数据；
+    - 在线接口这里使用 qfq；
+    - 若你的通达信策略必须严格使用不复权数据，应关闭在线兜底，
+      或改成与通达信完全一致的复权口径。
+    """
+    code = normalize_code(code)
+    digits = code[2:]
 
+    secid_prefix = "1" if code.startswith("sh") else "0"
+    if code.startswith("bj"):
+        secid_prefix = "0"
 
-# ===================== 去重 =====================
-def _seen_key(item):
-    if isinstance(item, (list, tuple)):
-        values = [str(x) for x in item]
-        if len(values) == 3 and values[1] in {"买", "候选"}:
-            return f"{values[0]}|{values[2]}"
-        return "|".join(values)
+    secid = f"{secid_prefix}.{digits}"
 
-    text = str(item)
-    parts = text.split("|")
-    if len(parts) == 3 and parts[1] in {"买", "候选"}:
-        return f"{parts[0]}|{parts[2]}"
-    return text
-
-
-def load_seen():
-    try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        if isinstance(data, list):
-            return {_seen_key(x) for x in data}
-
-        if isinstance(data, dict):
-            keys = data.get("sent") or data.get("keys") or []
-            return {_seen_key(x) for x in keys}
-
-        return set()
-    except Exception:
-        return set()
-
-
-def save_seen():
-    try:
-        today = datetime.now().date()
-        kept = set()
-
-        for raw_key in SENT_FORMAL | SENT_CANDIDATE:
-            key = _seen_key(raw_key)
-            parts = key.split("|")
-
-            if len(parts) >= 2:
-                try:
-                    signal_date = datetime.strptime(
-                        parts[-1], "%Y-%m-%d"
-                    ).date()
-                    if (today - signal_date).days <= 30:
-                        kept.add(key)
-                except ValueError:
-                    kept.add(key)
-            else:
-                kept.add(key)
-
-        with open(SEEN_FILE, "w", encoding="utf-8") as f:
-            json.dump(
-                sorted(kept),
-                f,
-                ensure_ascii=False,
-                indent=2
-            )
-    except Exception as e:
-        print("去重状态保存失败:", e, flush=True)
-
-
-# ===================== 行情与在线日线 =====================
-def normalize_quotes(quotes):
-    if isinstance(quotes, dict):
-        out = {}
-        for code, q in quotes.items():
-            if isinstance(q, dict) and q.get("price", 0):
-                out[str(code).zfill(6)] = q
-        return out
-
-    if isinstance(quotes, pd.DataFrame) and not quotes.empty:
-        out = {}
-        for row in quotes.to_dict("records"):
-            code = str(row.get("code", "")).zfill(6)
-            if code and row.get("price", 0):
-                out[code] = row
-        return out
-
-    return {}
-
-
-def records_to_map(df, code_col="code"):
-    if (
-        df is None
-        or not isinstance(df, pd.DataFrame)
-        or df.empty
-        or code_col not in df.columns
-    ):
-        return {}
-
-    out = {}
-    for row in df.to_dict("records"):
-        code = str(row.get(code_col, "")).zfill(6)
-        if code and code != "000000":
-            out[code] = row
-    return out
-
-
-def fetch_online_daily(code, tail=260):
-    if not ALLOW_ONLINE_DAILY:
-        return None
-
-    secid = f"1.{code}" if code.startswith(("6", "9")) else f"0.{code}"
     url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     params = {
         "secid": secid,
@@ -1848,494 +381,903 @@ def fetch_online_daily(code, tail=260):
         "fqt": "1",
         "beg": "0",
         "end": "20500101",
-        "lmt": str(tail),
+        "lmt": str(count),
     }
 
     try:
-        r = requests.get(
-            url,
-            params=params,
-            timeout=12,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Referer": "https://quote.eastmoney.com/",
-            }
-        )
-        data = r.json()
-        klines = ((data or {}).get("data") or {}).get("klines") or []
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
 
+        klines = (data.get("data") or {}).get("klines") or []
         if not klines:
-            return None
+            return pd.DataFrame()
 
         rows = []
         for line in klines:
-            p = str(line).split(",")
-            if len(p) < 6:
+            parts = line.split(",")
+            if len(parts) < 6:
                 continue
-            rows.append((
-                pd.Timestamp(p[0]),
-                float(p[1]),
-                float(p[3]),
-                float(p[4]),
-                float(p[2]),
-                float(p[5]),
-            ))
 
-        if len(rows) < 80:
-            return None
+            rows.append({
+                "date": pd.to_datetime(parts[0]),
+                "open": float(parts[1]),
+                "close": float(parts[2]),
+                "high": float(parts[3]),
+                "low": float(parts[4]),
+                "volume": float(parts[5]),
+                "amount": float(parts[6]) if len(parts) > 6 else 0.0,
+            })
 
-        return pd.DataFrame(
-            rows,
-            columns=["date", "open", "high", "low", "close", "volume"]
-        ).reset_index(drop=True)
+        df = pd.DataFrame(rows)
+        return df.drop_duplicates(subset=["date"]).sort_values("date")
+
+    except Exception as exc:
+        print(f"[在线日线失败] {code}：{exc}", flush=True)
+        return pd.DataFrame()
+
+
+# ============================================================
+# 实时行情
+# ============================================================
+
+def fetch_tencent_quotes(codes):
+    """
+    腾讯批量实时行情。
+
+    返回：
+    {
+        "sh601018": {
+            "name": "...",
+            "price": 3.89,
+            "open": ...,
+            "high": ...,
+            "low": ...,
+            "volume": ...,
+            "prev_close": ...,
+            "date": "20261223",
+            "time": "150000"
+        }
+    }
+    """
+    if not codes:
+        return {}
+
+    normalized = [normalize_code(x) for x in codes]
+    result = {}
+
+    # 腾讯接口一次不要传太多代码。
+    for i in range(0, len(normalized), 80):
+        batch = normalized[i:i + 80]
+        url = "https://qt.gtimg.cn/q=" + ",".join(batch)
+
+        try:
+            resp = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=15
+            )
+            resp.encoding = "gbk"
+            text = resp.text
+        except Exception as exc:
+            print(f"[腾讯行情失败] 第 {i} 批：{exc}", flush=True)
+            continue
+
+        for line in text.split(";"):
+            line = line.strip()
+            if not line or "=" not in line:
+                continue
+
+            try:
+                left, right = line.split("=", 1)
+                code = left.replace("v_", "").strip().lower()
+                raw = right.strip().strip('"')
+                parts = raw.split("~")
+
+                if len(parts) < 37:
+                    continue
+
+                name = parts[1]
+                price = float(parts[3]) if parts[3] else 0.0
+                prev_close = float(parts[4]) if parts[4] else 0.0
+                open_p = float(parts[5]) if parts[5] else 0.0
+                volume = float(parts[6]) if parts[6] else 0.0
+                high = float(parts[33]) if len(parts) > 33 and parts[33] else price
+                low = float(parts[34]) if len(parts) > 34 and parts[34] else price
+
+                quote_date = ""
+                quote_time = ""
+                if len(parts) > 30:
+                    quote_date = parts[30].replace("-", "")
+                    quote_time = parts[31].replace(":", "")
+
+                result[code] = {
+                    "name": name,
+                    "price": price,
+                    "open": open_p,
+                    "high": high,
+                    "low": low,
+                    "volume": volume,
+                    "prev_close": prev_close,
+                    "date": quote_date,
+                    "time": quote_time,
+                }
+            except Exception:
+                continue
+
+        time.sleep(0.15)
+
+    return result
+
+
+def merge_realtime_bar(df, quote, code):
+    """
+    将实时行情合并为当日未完成 K 线。
+
+    如果历史数据已经包含当日，则更新最后一根；
+    如果没有，则追加当日 K 线。
+    """
+    if df is None or df.empty or quote is None:
+        return df
+
+    df = df.copy()
+    today = now_cn().strftime("%Y%m%d")
+
+    # 优先使用行情时间中的日期；没有则用北京时间日期。
+    quote_date = quote.get("date") or today
+
+    try:
+        qdate = pd.to_datetime(quote_date, format="%Y%m%d")
     except Exception:
+        qdate = pd.Timestamp(now_cn().date())
+
+    if "date" not in df.columns:
+        return df
+
+    last_date = df["date"].iloc[-1]
+
+    # 行情日期早于最后一根日期，不追加旧数据。
+    if qdate < last_date:
+        return df
+
+    price = quote.get("price", 0.0)
+    if price <= 0:
+        return df
+
+    open_p = quote.get("open", price) or price
+    high = quote.get("high", price) or price
+    low = quote.get("low", price) or price
+    volume = quote.get("volume", 0.0) or 0.0
+
+    high = max(high, open_p, price)
+    low = min(low, open_p, price)
+
+    if qdate == last_date:
+        idx = df.index[-1]
+        df.loc[idx, "high"] = high
+        df.loc[idx, "low"] = low
+        df.loc[idx, "close"] = price
+
+        # 若历史成交量为 0，而实时成交量有效，则覆盖。
+        if float(df.loc[idx, "volume"] or 0) <= 0 and volume > 0:
+            df.loc[idx, "volume"] = volume
+        else:
+            # 盘中累计成交量通常应取较大值，避免数据回退。
+            df.loc[idx, "volume"] = max(
+                float(df.loc[idx, "volume"] or 0),
+                volume
+            )
+    elif qdate > last_date:
+        new_row = {
+            "date": qdate,
+            "open": open_p,
+            "high": high,
+            "low": low,
+            "close": price,
+            "volume": volume,
+            "amount": 0.0,
+        }
+        df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+
+    return df
+
+
+# ============================================================
+# 指标计算
+# ============================================================
+
+def calc_ma(df, window):
+    return df["close"].rolling(window=window, min_periods=window).mean()
+
+
+def calc_kdj(df, n=9, m1=3, m2=3):
+    low_n = df["low"].rolling(n, min_periods=n).min()
+    high_n = df["high"].rolling(n, min_periods=n).max()
+
+    rsv = (
+        (df["close"] - low_n)
+        / (high_n - low_n).replace(0, pd.NA)
+        * 100
+    )
+
+    k = rsv.ewm(alpha=1 / m1, adjust=False).mean()
+    d = k.ewm(alpha=1 / m2, adjust=False).mean()
+    j = 3 * k - 2 * d
+
+    return k, d, j
+
+
+def calc_indicators(df):
+    df = df.copy()
+
+    for n in (5, 10, 20, 30, 60):
+        df[f"MA{n}"] = calc_ma(df, n)
+
+    df["VOL_MA5"] = df["volume"].rolling(VOL_MA_SHORT, min_periods=VOL_MA_SHORT).mean()
+    df["VOL_MA20"] = df["volume"].rolling(VOL_MA_LONG, min_periods=VOL_MA_LONG).mean()
+
+    k, d, j = calc_kdj(df, KDJ_N, KDJ_M1, KDJ_M2)
+    df["K"] = k
+    df["D"] = d
+    df["J"] = j
+
+    df["MA20_BIAS"] = (df["close"] / df["MA20"] - 1) * 100
+
+    return df
+
+
+# ============================================================
+# 策略条件
+# ============================================================
+
+def calculate_raw_condition(df):
+    """
+    计算原始买入条件。
+
+    这里按你之前的描述实现：
+    1. 股价大于最低价格；
+    2. 近 15 日没有快速暴跌；
+    3. 近 8 日回踩 MA20 或 MA30；
+    4. 当日企稳；
+    5. 量能处于合理区间；
+    6. KDJ 在指定区间；
+    7. MA20 乖离不超过 10%。
+
+    如果你的通达信公式还有其他条件，需要把对应部分补到这里。
+    """
+    if df is None or len(df) < 60:
+        return pd.Series(False, index=df.index), {}
+
+    df = calc_indicators(df)
+    i = df.index[-1]
+    prev = df.index[-2]
+
+    close = df["close"]
+    open_p = df["open"]
+    volume = df["volume"]
+
+    # 1. 价格过滤
+    price_ok = close > MIN_PRICE
+
+    # 2. 近 15 日没有暴跌
+    crash_ok = pd.Series(True, index=df.index)
+    for n in range(1, FLASH_CRASH_DAYS + 1):
+        if len(df) > n:
+            crash_ok &= close / close.shift(n) > FLASH_CRASH_LIMIT
+
+    # 3. 近 8 日回踩 MA20 或 MA30
+    pullback_ok = pd.Series(False, index=df.index)
+
+    for ma_col in ["MA20", "MA30"]:
+        ma = df[ma_col]
+
+        for n in range(1, PULLBACK_DAYS + 1):
+            if len(df) <= n:
+                continue
+
+            low = df["low"].shift(n)
+            ma_value = ma.shift(n)
+
+            touched = (
+                (low >= ma_value * PULLBACK_LOW)
+                & (low <= ma_value * PULLBACK_HIGH)
+            )
+            pullback_ok |= touched
+
+    # 4. 当日企稳：收阳、收盘价高于开盘、收盘站上 MA5/MA10/MA20
+    bullish = close > open_p
+    stand_ma = (
+        (close > df["MA5"])
+        & (close > df["MA10"])
+        & (close > df["MA20"])
+    )
+
+    # 5. 量能条件
+    vol_ma5 = df["VOL_MA5"]
+    vol_ma20 = df["VOL_MA20"]
+
+    volume_ratio = volume / vol_ma20.replace(0, pd.NA)
+    volume_ok = (
+        (volume >= vol_ma20 * VOL_LOW_RATIO)
+        & (volume <= vol_ma20 * VOL_HIGH_RATIO)
+    )
+
+    # 今日成交量相对昨日放量，但不要异常暴量
+    volume_rise = volume > volume.shift(1) * VOL_RISE_RATIO
+    volume_rise &= volume <= vol_ma20 * VOL_HIGH_RATIO
+
+    # 6. KDJ 区间
+    kdj_ok = (
+        (df["K"] >= KDJ_K_MIN)
+        & (df["K"] <= KDJ_K_MAX)
+        & (df["J"] >= df["K"])
+    )
+
+    # 7. MA20 乖离
+    bias_ok = (
+        (df["MA20_BIAS"] >= 0)
+        & (df["MA20_BIAS"] <= 10)
+    )
+
+    raw = (
+        price_ok
+        & crash_ok
+        & pullback_ok
+        & bullish
+        & stand_ma
+        & volume_ok
+        & volume_rise
+        & kdj_ok
+        & bias_ok
+    )
+
+    raw = raw.fillna(False)
+
+    detail = {
+        "price_ok": bool(price_ok.iloc[-1]),
+        "crash_ok": bool(crash_ok.iloc[-1]),
+        "pullback_ok": bool(pullback_ok.iloc[-1]),
+        "bullish": bool(bullish.iloc[-1]),
+        "stand_ma": bool(stand_ma.iloc[-1]),
+        "volume_ok": bool(volume_ok.iloc[-1]),
+        "volume_rise": bool(volume_rise.iloc[-1]),
+        "kdj_ok": bool(kdj_ok.iloc[-1]),
+        "bias_ok": bool(bias_ok.iloc[-1]),
+        "k": float(df["K"].iloc[-1]) if pd.notna(df["K"].iloc[-1]) else None,
+        "d": float(df["D"].iloc[-1]) if pd.notna(df["D"].iloc[-1]) else None,
+        "j": float(df["J"].iloc[-1]) if pd.notna(df["J"].iloc[-1]) else None,
+        "bias": float(df["MA20_BIAS"].iloc[-1]) if pd.notna(df["MA20_BIAS"].iloc[-1]) else None,
+        "volume_ratio": float(volume_ratio.iloc[-1]) if pd.notna(volume_ratio.iloc[-1]) else None,
+        "ma5": float(df["MA5"].iloc[-1]) if pd.notna(df["MA5"].iloc[-1]) else None,
+        "ma10": float(df["MA10"].iloc[-1]) if pd.notna(df["MA10"].iloc[-1]) else None,
+        "ma20": float(df["MA20"].iloc[-1]) if pd.notna(df["MA20"].iloc[-1]) else None,
+        "ma30": float(df["MA30"].iloc[-1]) if pd.notna(df["MA30"].iloc[-1]) else None,
+        "ma60": float(df["MA60"].iloc[-1]) if pd.notna(df["MA60"].iloc[-1]) else None,
+        "close": float(close.iloc[-1]),
+        "date": df["date"].iloc[-1].strftime("%Y-%m-%d"),
+    }
+
+    missing = []
+    if not detail["price_ok"]:
+        missing.append("价格")
+    if not detail["crash_ok"]:
+        missing.append("无急跌")
+    if not detail["pullback_ok"]:
+        missing.append("回踩")
+    if not detail["bullish"]:
+        missing.append("阳线")
+    if not detail["stand_ma"]:
+        missing.append("站上均线")
+    if not detail["volume_ok"]:
+        missing.append("量能区间")
+    if not detail["volume_rise"]:
+        missing.append("放量")
+    if not detail["kdj_ok"]:
+        missing.append("KDJ")
+    if not detail["bias_ok"]:
+        missing.append("乖离")
+
+    detail["missing"] = missing
+
+    return raw, detail
+
+
+def apply_filter(raw_signal, cooldown=SIGNAL_COOLDOWN_BARS):
+    """
+    模拟通达信 FILTER(X,N)：
+    信号出现后，未来 N 根 K 线内不再出现信号。
+
+    注意：
+    通达信 FILTER 的具体边界在不同版本中可能略有差异。
+    本实现采用：
+    命中后跳过后续 cooldown 根 K 线。
+    """
+    if raw_signal is None or len(raw_signal) == 0:
+        return raw_signal
+
+    result = pd.Series(False, index=raw_signal.index)
+    last_signal_pos = -cooldown - 1
+
+    for pos, value in enumerate(raw_signal.fillna(False)):
+        if bool(value) and pos - last_signal_pos > cooldown:
+            result.iloc[pos] = True
+            last_signal_pos = pos
+
+    return result
+
+
+# ============================================================
+# 股票池
+# ============================================================
+
+def load_universe(day_files, quotes):
+    """
+    从 .day 文件生成股票池。
+
+    排除：
+    - 指数、基金、债券等非普通股票；
+    - 名称中含 ST、退、停牌等风险标记的股票。
+
+    如果名称接口没有返回，默认保留，避免误删。
+    """
+    universe = []
+
+    for code, path in day_files.items():
+        digits = bare_code(code)
+
+        # 只保留普通股票代码。
+        if not (
+            digits.startswith(("60", "00", "30", "68", "83", "87", "43", "92"))
+        ):
+            continue
+
+        quote = quotes.get(code, {})
+        name = quote.get("name", "") or ""
+
+        if any(x in name.upper() for x in ["ST", "*ST", "退"]):
+            continue
+
+        universe.append({
+            "code": code,
+            "name": name or digits,
+            "path": path,
+        })
+
+    return universe
+
+
+# ============================================================
+# 去重状态
+# ============================================================
+
+def load_seen():
+    if not os.path.exists(SEEN_FILE):
+        return {}
+
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, list):
+            return {str(x): True for x in data}
+    except Exception as exc:
+        print(f"[去重文件读取失败] {exc}", flush=True)
+
+    return {}
+
+
+def save_seen(seen):
+    try:
+        tmp = SEEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(seen, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SEEN_FILE)
+    except Exception as exc:
+        print(f"[去重文件保存失败] {exc}", flush=True)
+
+
+# ============================================================
+# 钉钉、日志、弹窗
+# ============================================================
+
+def send_dingtalk(msg):
+    """发送钉钉文本消息。"""
+    if not PUSH_URL:
+        print("[钉钉未发送] PUSH_URL 为空", flush=True)
+        return False
+
+    if PUSH_TYPE and PUSH_TYPE != "dingtalk":
+        print(f"[钉钉未发送] PUSH_TYPE={PUSH_TYPE}", flush=True)
+        return False
+
+    payload = {
+        "msgtype": "text",
+        "text": {
+            "content": msg
+        }
+    }
+
+    try:
+        resp = requests.post(
+            PUSH_URL,
+            json=payload,
+            timeout=15
+        )
+
+        try:
+            result = resp.json()
+        except Exception:
+            result = {"raw": resp.text}
+
+        if resp.status_code == 200 and result.get("errcode", 0) == 0:
+            print("[钉钉发送成功]", flush=True)
+            return True
+
+        print(
+            f"[钉钉发送失败] HTTP={resp.status_code} "
+            f"结果={result}",
+            flush=True
+        )
+        return False
+
+    except Exception as exc:
+        print(f"[钉钉请求异常] {exc}", flush=True)
+        return False
+
+
+def popup_and_sound(title, msg):
+    """
+    Windows 本地弹窗和声音。
+
+    GitHub Actions 是 Linux，弹窗不会生效，也不会报错。
+    这里不再调用 send_dingtalk，避免重复推送。
+    """
+    if sys.platform != "win32":
+        return
+
+    try:
+        import winsound
+        winsound.Beep(880, 300)
+        winsound.Beep(1175, 300)
+    except Exception:
+        pass
+
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            msg,
+            title,
+            0x40 | 0x1000
+        )
+    except Exception:
+        pass
+
+
+def notify(title, msg, send_ding=True, popup=True):
+    """统一通知入口，避免重复钉钉。"""
+    print("\n" + "=" * 60, flush=True)
+    print(msg, flush=True)
+    print("=" * 60, flush=True)
+
+    if popup:
+        popup_and_sound(title, msg)
+
+    if send_ding:
+        send_dingtalk(msg)
+
+
+def append_text_file(path, text):
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except Exception as exc:
+        print(f"[日志写入失败] {path}: {exc}", flush=True)
+
+
+def format_signal_message(item):
+    code = item["code"]
+    name = item.get("name", "")
+    date = item.get("date", "")
+    price = item.get("price", 0.0)
+
+    detail = item.get("detail", {})
+
+    lines = [
+        f"🔴 买入信号：{name}（{bare_code(code)}）",
+        f"信号日期：{date}",
+        f"现价：{price:.2f}",
+    ]
+
+    if detail.get("ma5") is not None:
+        lines.append(
+            f"MA5/10/20/30/60："
+            f"{detail['ma5']:.2f}/"
+            f"{detail['ma10']:.2f}/"
+            f"{detail['ma20']:.2f}/"
+            f"{detail['ma30']:.2f}/"
+            f"{detail['ma60']:.2f}"
+        )
+
+    if detail.get("k") is not None:
+        lines.append(
+            f"KDJ：K={detail['k']:.1f} "
+            f"D={detail['d']:.1f} "
+            f"J={detail['j']:.1f}"
+        )
+
+    if detail.get("bias") is not None:
+        lines.append(f"MA20 乖离：{detail['bias']:.2f}%")
+
+    if detail.get("volume_ratio") is not None:
+        lines.append(f"量比参考：{detail['volume_ratio']:.2f}")
+
+    lines.append(f"触发时间：{now_cn().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# 单只股票处理
+# ============================================================
+
+def get_daily_df(code, quote=None):
+    """
+    优先本地通达信日线；
+    本地不存在或数据不足时，允许在线兜底。
+    """
+    path = find_day_file(code)
+
+    df = pd.DataFrame()
+
+    if path:
+        df = parse_tdx_day(path)
+
+    # 本地数据不足，尝试在线日线。
+    if (df is None or len(df) < 60) and ALLOW_ONLINE_DAILY:
+        online = fetch_online_daily(code, count=120)
+        if online is not None and len(online) >= 60:
+            df = online
+
+    # 合并实时行情。
+    if quote is not None:
+        df = merge_realtime_bar(df, quote, code)
+
+    if df is None or len(df) < 60:
         return None
 
-
-def get_quotes(universe):
-    print("使用腾讯实时行情...", flush=True)
-    quotes = normalize_quotes(fetch_quotes_tencent(universe))
-    if quotes:
-        print(f"腾讯获取 {len(quotes)} 只", flush=True)
-        return quotes, "腾讯"
-
-    print("腾讯失败，切换新浪...", flush=True)
-    quotes = normalize_quotes(fetch_quotes_sina(universe))
-    if quotes:
-        print(f"新浪获取 {len(quotes)} 只", flush=True)
-        return quotes, "新浪"
-
-    print("新浪失败，切换东方财富...", flush=True)
-    quotes = normalize_quotes(fetch_quotes_eastmoney(universe))
-    if quotes:
-        print(f"东财获取 {len(quotes)} 只", flush=True)
-        return quotes, "东财"
-
-    print("所有实时源失败，使用本地日线", flush=True)
-    return {}, "本地"
+    return df
 
 
-# ===================== 主流程 =====================
-def main():
-    global SENT_FORMAL, SENT_CANDIDATE
+def process_one(code, name, quote, seen, diagnostics=False):
+    """
+    处理一只股票。
 
-    SENT_FORMAL = load_seen()
-    SENT_CANDIDATE = set(SENT_FORMAL)
+    返回：
+    - 有最终信号：返回 signal dict
+    - 无信号：返回 None
+    """
+    df = get_daily_df(code, quote)
+    if df is None or len(df) < 60:
+        if diagnostics:
+            print(
+                f"[跳过] {code} {name}：有效K线不足",
+                flush=True
+            )
+        return None
 
-    if TDX_DIR and os.path.isdir(TDX_DIR):
-        ensure_local_data(force_check=True, reason="启动")
-    else:
+    raw, detail = calculate_raw_condition(df)
+    filtered = apply_filter(raw)
+
+    trigger_date = detail.get("date", "")
+    price = detail.get("close", 0.0)
+
+    # 只有最终过滤条件成立，才算买入信号。
+    if not bool(filtered.iloc[-1]):
+        if diagnostics:
+            missing = detail.get("missing", [])
+            print(
+                f"[未触发] {code} {name} "
+                f"日期={trigger_date} "
+                f"价格={price:.2f} "
+                f"原始={bool(raw.iloc[-1])} "
+                f"过滤后={bool(filtered.iloc[-1])} "
+                f"缺失={','.join(missing) if missing else '无'} "
+                f"K={detail.get('k')} "
+                f"D={detail.get('d')} "
+                f"J={detail.get('j')} "
+                f"乖离={detail.get('bias')}",
+                flush=True
+            )
+        return None
+
+    dedup_key = f"{bare_code(code)}|{trigger_date}"
+
+    if dedup_key in seen:
         print(
-            f"未配置通达信目录（TDX_DIR={TDX_DIR or '空'}），"
-            "使用在线日线兜底",
+            f"[已去重] {code} {name} {trigger_date}",
             flush=True
         )
+        return None
 
-    print("加载股票列表...", flush=True)
-    universe = build_universe(force=False)
+    signal = {
+        "code": code,
+        "name": name,
+        "date": trigger_date,
+        "price": price,
+        "detail": detail,
+        "dedup_key": dedup_key,
+    }
 
+    return signal
+
+
+# ============================================================
+# 强制测试
+# ============================================================
+
+def send_force_test():
+    msg = (
+        "🔴 买入信号测试\n"
+        "这是一条强制测试消息，不代表真实市场信号。\n"
+        f"测试时间：{now_cn().strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+    notify("小韩均线监控测试", msg)
+
+
+# ============================================================
+# 主流程
+# ============================================================
+
+def run_once():
+    print(f"[启动] 北京时间：{now_cn().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f"[模式] FORCE_TEST={FORCE_TEST or '全市场'}", flush=True)
+    print(f"[时区] TZ={os.environ.get('TZ', '未设置')}", flush=True)
+    print(f"[行情] PUSH_TYPE={PUSH_TYPE or '未设置'}", flush=True)
+
+    phase = market_phase()
+    print(f"[交易阶段] {phase}", flush=True)
+
+    if FORCE_TRADING_TIME and not is_trading_time():
+        print("[跳过] 当前不是 A 股交易时间", flush=True)
+        return
+
+    # 强制发送测试。
+    if FORCE_TEST == "买":
+        send_force_test()
+        return
+
+    seen = load_seen()
+
+    # 匹配模式：只处理 TEST_CODES。
     if FORCE_TEST == "匹配":
-        test_set = {str(code).zfill(6) for code in TEST_CODES}
-        filtered_universe = [
-            (code, name)
-            for code, name in universe
-            if code in test_set
-        ]
+        codes = [normalize_code(x) for x in TEST_CODES if x.strip()]
+        print(f"[匹配模式] 测试股票：{', '.join(codes)}", flush=True)
 
-        existing = {code for code, _ in filtered_universe}
-        for code in TEST_CODES:
-            code = str(code).zfill(6)
-            if code not in existing:
-                filtered_universe.append((code, code))
+        quotes = fetch_tencent_quotes(codes)
 
-        universe = filtered_universe
-        print(
-            f"匹配测试股票：{[code for code, _ in universe]}",
-            flush=True
-        )
+        signals = []
 
-    if not universe:
-        raise SystemExit(
-            "股票列表为空，请检查 TDX_DIR、网络或在线数据源"
-        )
+        for code in codes:
+            quote = quotes.get(code)
+            name = (quote or {}).get("name", "") or bare_code(code)
 
-    quotes_for_names, _ = get_quotes(universe)
-    name_updated = 0
-
-    for i, (code, name) in enumerate(universe):
-        quote_name = (quotes_for_names.get(code) or {}).get("name")
-        if quote_name and quote_name != code and (not name or name == code):
-            universe[i] = (code, quote_name)
-            name_updated += 1
-
-    if name_updated:
-        print(f"实时行情补齐股票名称: {name_updated} 只", flush=True)
-
-    if ENABLE_FINANCIAL_FILTER:
-        financial_df = refresh_financial(universe=universe)
-    else:
-        financial_df = pd.DataFrame(columns=["code"])
-
-    if ENABLE_TURNOVER_FILTER:
-        float_df = refresh_float_share()
-    else:
-        float_df = pd.DataFrame(columns=["code"])
-
-    financial_map = records_to_map(financial_df)
-    float_map = records_to_map(float_df)
-
-    last_financial_refresh = time.time()
-    last_float_refresh = time.time()
-
-    while True:
-        try:
-            now = datetime.now()
-
-            if (
-                TDX_DIR
-                and os.path.isdir(TDX_DIR)
-                and now.weekday() < 5
-                and now.time() >= dtime(15, 10)
-            ):
-                today = now.strftime("%Y-%m-%d")
-                if LAST_DATA_UPDATE_DATE != today:
-                    print("收盘后检查日线更新...", flush=True)
-                    if ensure_local_data(
-                        force_check=True,
-                        reason="收盘后"
-                    ):
-                        universe = build_universe(force=True)
-                        print(
-                            "更新后股票数:",
-                            len(universe),
-                            flush=True
-                        )
-
-            if (
-                ENABLE_FINANCIAL_FILTER
-                and time.time() - last_financial_refresh
-                > FINANCIAL_REFRESH_SEC
-            ):
-                financial_df = refresh_financial(
-                    force=True,
-                    universe=universe
-                )
-                financial_map = records_to_map(financial_df)
-                last_financial_refresh = time.time()
-
-            if (
-                ENABLE_TURNOVER_FILTER
-                and time.time() - last_float_refresh
-                > FLOAT_REFRESH_SEC
-            ):
-                float_df = refresh_float_share(force=True)
-                float_map = records_to_map(float_df)
-                last_float_refresh = time.time()
-
-            if not FORCE_TRADING_TIME and not is_trading_time():
-                print(
-                    f"[{now:%H:%M:%S}] 非交易时间，等待中...",
-                    flush=True
-                )
-                time.sleep(60)
-                continue
-
-            if FORCE_TRADING_TIME and USE_LOCAL_DATA_IN_TEST:
-                quotes, source = {}, "本地日线测试"
-                print(
-                    f"[{now:%H:%M:%S}] 测试模式："
-                    f"使用本地日线扫描 {len(universe)} 只",
-                    flush=True
-                )
-            else:
-                quotes, source = get_quotes(universe)
-                print(
-                    f"[{now:%H:%M:%S}] 使用{source}行情，"
-                    f"扫描 {len(universe)} 只",
-                    flush=True
-                )
-
-            confirm_mode = (
-                False
-                if FORCE_TRADING_TIME
-                else is_after_close_confirm_time()
+            signal = process_one(
+                code=code,
+                name=name,
+                quote=quote,
+                seen=seen,
+                diagnostics=True
             )
 
-            scanned = 0
-            candidate_count = 0
-            formal_count = 0
+            if signal:
+                signals.append(signal)
 
-            for code, name in universe:
-                market = "sh" if code.startswith(("6", "9")) else "sz"
-                path = os.path.join(
-                    tdx_lday_dir(market),
-                    f"{market}{code}.day"
-                )
+        for signal in signals:
+            msg = format_signal_message(signal)
+            notify("🔴 小韩均线买入信号", msg)
 
-                if not os.path.exists(path):
-                    candidates = glob.glob(
-                        os.path.join(
-                            tdx_lday_dir(market),
-                            f"*{code}.day"
-                        )
-                    )
-                    path = candidates[0] if candidates else path
+            seen[signal["dedup_key"]] = {
+                "date": signal["date"],
+                "name": signal["name"],
+                "price": signal["price"],
+                "notified_at": now_cn().isoformat(),
+            }
 
-                df = read_tdx_day(path, tail=260)
-                if df is None or not is_recent(df, 45):
-                    df = fetch_online_daily(code, tail=260)
+            append_text_file(
+                SIGNAL_FILE,
+                f"{now_cn().strftime('%Y-%m-%d %H:%M:%S')} "
+                f"{signal['code']} {signal['name']} "
+                f"{signal['date']} {signal['price']:.2f}"
+            )
 
-                if df is None or not is_recent(df, 45):
-                    continue
+        save_seen(seen)
 
-                if (
-                    FORCE_TEST == "匹配"
-                    and TEST_CODES
-                    and code not in TEST_CODES
-                ):
-                    continue
+        if MATCH_ONCE:
+            print("[匹配模式] MATCH_ONCE=true，本轮退出", flush=True)
 
-                q = quotes.get(code) if isinstance(quotes, dict) else None
-                if q is not None and not isinstance(q, dict):
-                    q = None
+        print(f"[匹配完成] 正式信号 {len(signals)}", flush=True)
+        return
 
-                if q and q.get("name") and (not name or name == code):
-                    name = str(q["name"]).strip()
+    # 全市场正式模式。
+    day_files = scan_day_files()
+    print(f"[日线] 当前可用 .day 文件数：{len(day_files)}", flush=True)
 
-                df = merge_today(df, q)
-                if df is None or len(df) < 80:
-                    continue
+    if not day_files:
+        print("[错误] 没有扫描到日线文件", flush=True)
+        return
 
-                financial_row = financial_map.get(code)
-                float_row = float_map.get(code)
-                turnover_override = (q or {}).get("turnover")
+    codes = list(day_files.keys())
+    print(f"[股票池] day 文件股票数：{len(codes)}", flush=True)
 
-                if FORCE_TEST in ("买", "候选"):
-                    sig, trigger_date, price, detail = detect_signal(
-                        df,
-                        code,
-                        name,
-                        financial_row,
-                        float_row,
-                        force=FORCE_TEST
-                    )
+    quotes = fetch_tencent_quotes(codes)
+    print(f"[行情] 腾讯获取：{len(quotes)} 只", flush=True)
 
-                elif FORCE_TEST == "匹配":
-                    condition, detail = evaluate_conditions(
-                        df,
-                        name,
-                        code,
-                        financial_row,
-                        float_row,
-                        turnover_override=turnover_override
-                    )
+    universe = load_universe(day_files, quotes)
+    print(f"[股票池] 过滤后：{len(universe)} 只", flush=True)
 
-                    if condition is None:
-                        continue
+    signals = []
+    candidates = []
 
-                    trigger_date = df["date"].iloc[-1].strftime("%Y-%m-%d")
-                    price = float(df["close"].iloc[-1])
+    # 全市场扫描时，每 500 只输出一次进度。
+    for idx, item in enumerate(universe, 1):
+        code = item["code"]
+        name = item["name"]
+        quote = quotes.get(code)
 
-                    # 匹配模式也使用 FILTER 冷却。
-                    filtered = apply_filter(condition)
+        signal = process_one(
+            code=code,
+            name=name,
+            quote=quote,
+            seen=seen,
+            diagnostics=False
+        )
 
-                    # 只有最终买入信号才继续；
-                    # 未满足、冷却期内均不打印、不弹窗、不发钉钉。
-                    sig = "买" if bool(filtered.iloc[-1]) else None
+        if signal:
+            signals.append(signal)
 
-                else:
-                    condition, detail = evaluate_conditions(
-                        df,
-                        name,
-                        code,
-                        financial_row,
-                        float_row,
-                        turnover_override=turnover_override
-                    )
+        if idx % 500 == 0:
+            print(
+                f"[进度] {idx}/{len(universe)}，"
+                f"当前信号 {len(signals)}",
+                flush=True
+            )
 
-                    if condition is None:
-                        continue
+    for signal in signals:
+        msg = format_signal_message(signal)
+        notify("🔴 小韩均线买入信号", msg)
 
-                    filtered = apply_filter(condition)
+        seen[signal["dedup_key"]] = {
+            "date": signal["date"],
+            "name": signal["name"],
+            "price": signal["price"],
+            "notified_at": now_cn().isoformat(),
+        }
 
-                    if bool(filtered.iloc[-1]):
-                        sig = "买"
-                        trigger_date = df["date"].iloc[-1].strftime("%Y-%m-%d")
-                        price = float(df["close"].iloc[-1])
-                    else:
-                        core_names = [
-                            "趋势",
-                            "多头",
-                            "发散/紧凑",
-                            "回踩",
-                            "企稳",
-                            "乖离",
-                            "量能",
-                            "KDJ",
-                        ]
-                        core_ok = all(
-                            detail["checks"].get(x, False)
-                            for x in core_names
-                        )
+        append_text_file(
+            SIGNAL_FILE,
+            f"{now_cn().strftime('%Y-%m-%d %H:%M:%S')} "
+            f"{signal['code']} {signal['name']} "
+            f"{signal['date']} {signal['price']:.2f}"
+        )
 
-                        if core_ok and not confirm_mode:
-                            sig = "候选"
-                            trigger_date = df["date"].iloc[-1].strftime("%Y-%m-%d")
-                            price = float(df["close"].iloc[-1])
-                        else:
-                            sig = None
+    save_seen(seen)
 
-                if FORCE_TEST == "匹配":
-                    scanned += 1
+    print(
+        f"[扫描完成] 正式信号 {len(signals)}，候选 {len(candidates)}",
+        flush=True
+    )
 
-                    if sig != "买":
-                        continue
 
-                    # 同一股票、同一信号日期只提醒一次。
-                    dedup_key = f"{code}|{trigger_date}"
-                    if dedup_key in SENT_FORMAL:
-                        print(
-                            f"跳过重复买入信号：{code} {trigger_date}",
-                            flush=True
-                        )
-                        continue
-
-                    title, msg = signal_message(
-                        code,
-                        name,
-                        sig,
-                        trigger_date,
-                        price,
-                        detail
-                    )
-
-                    write_formal_log(
-                        code,
-                        name,
-                        trigger_date,
-                        price,
-                        detail
-                    )
-
-                    # 只在这里统一发送一次：
-                    # notify 内部负责打印、弹窗和钉钉，不再重复调用 send_dingtalk。
-                    notify(
-                        title,
-                        msg,
-                        send_ding=True,
-                        popup=True
-                    )
-
-                    SENT_FORMAL.add(dedup_key)
-                    SENT_CANDIDATE.add(dedup_key)
-                    save_seen()
-                    formal_count += 1
-                    continue
-
-                if not sig:
-                    continue
-
-                today = trigger_date or now.strftime("%Y-%m-%d")
-                dedup_key = f"{code}|{today}"
-
-                if dedup_key in SENT_FORMAL:
-                    continue
-
-                title, msg = signal_message(
-                    code,
-                    name,
-                    sig,
-                    trigger_date,
-                    price,
-                    detail
-                )
-
-                if sig == "买":
-                    write_formal_log(
-                        code,
-                        name,
-                        trigger_date,
-                        price,
-                        detail
-                    )
-
-                    popup_enabled = (
-                        ENABLE_CLOSE_CONFIRM_ALERT
-                        or not confirm_mode
-                    )
-
-                    notify(
-                        title,
-                        msg,
-                        send_ding=True,
-                        popup=popup_enabled
-                    )
-                    formal_count += 1
-                else:
-                    write_candidate_log(
-                        code,
-                        name,
-                        trigger_date,
-                        price,
-                        detail
-                    )
-
-                    notify(
-                        title,
-                        msg,
-                        send_ding=True,
-                        popup=ENABLE_INTRADAY_CANDIDATE_ALERT
-                    )
-                    candidate_count += 1
-
-                SENT_FORMAL.add(dedup_key)
-                SENT_CANDIDATE.add(dedup_key)
-                save_seen()
-
-                scanned += 1
-                if scanned % 300 == 0:
-                    print(
-                        f"已扫描 {scanned}/{len(universe)}，"
-                        f"正式 {formal_count}，候选 {candidate_count}",
-                        flush=True
-                    )
-
-            if FORCE_TEST == "匹配":
-                print(
-                    f"匹配测试完成：检查 {scanned} 只，"
-                    f"触发买入信号 {formal_count} 只。",
-                    flush=True
-                )
-
-                if MATCH_ONCE:
-                    print(
-                        "MATCH_ONCE=True，本轮结束后退出。",
-                        flush=True
-                    )
-                    break
-            else:
-                print(
-                    f"扫描完成：正式信号 {formal_count}，"
-                    f"候选 {candidate_count}",
-                    flush=True
-                )
-
-                if SCAN_ONCE:
-                    break
-
-                print(
-                    f"等待 {SCAN_INTERVAL_SEC} 秒",
-                    flush=True
-                )
-                time.sleep(SCAN_INTERVAL_SEC)
-
-        except KeyboardInterrupt:
-            print("程序已手动停止", flush=True)
-            break
-        except Exception as e:
-            print("运行异常:", repr(e), flush=True)
-            traceback.print_exc()
-            time.sleep(10)
+def main():
+    try:
+        run_once()
+    except Exception as exc:
+        print(f"[程序异常] {type(exc).__name__}: {exc}", flush=True)
+        raise
 
 
 if __name__ == "__main__":
