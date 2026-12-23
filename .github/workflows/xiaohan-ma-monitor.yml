@@ -11,8 +11,13 @@ on:
         description: "是否只扫描一次后退出"
         required: false
         default: "true"
+  # GitHub Actions 使用 UTC；下面对应北京时间 09:25-11:30、13:00-15:05。
+  # 非交易时间即使被触发，Python 也会自动跳过扫描。
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "25 1 * * 1-5"
+    - cron: "*/5 2-3 * * 1-5"
+    - cron: "0 4-6 * * 1-5"
+    - cron: "5 7 * * 1-5"
 
 jobs:
   monitor-xiaohan-ma:
@@ -92,7 +97,9 @@ jobs:
           PUSH_TYPE: ${{ secrets.XIAOHAN_PUSH_TYPE || secrets.PUSH_TYPE }}
           PUSH_URL: ${{ secrets.XIAOHAN_PUSH_URL || secrets.PUSH_URL }}
           FORCE_TEST: ${{ github.event.inputs.force_test || '' }}
-          SCAN_ONCE: ${{ github.event.inputs.scan_once || 'true' }}
+          # 定时任务每次只扫描一轮后退出；同一股票当天由 seen 文件去重。
+          # 手动测试时可在 workflow_dispatch 输入 scan_once=true。
+          SCAN_ONCE: ${{ github.event_name == 'schedule' && 'true' || (github.event.inputs.scan_once || 'true') }}
           FORCE_TRADING_TIME: "false"
           ALLOW_ONLINE_DAILY: "true"
           ENABLE_FINANCIAL_FILTER: "false"
@@ -105,7 +112,8 @@ jobs:
         run: |
           git config user.name "xiaohan-bot"
           git config user.email "xiaohan-bot@local"
-          git add seen_xiaohan_ma.json 小韩MA信号记录.txt 小韩MA盘中候选.txt 信号记录.txt 盘中候选.txt 2>/dev/null || true
+          # 只提交本任务的状态和日志，避免影响其他监控任务。
+          git add seen_xiaohan_ma.json 小韩MA信号记录.txt 小韩MA盘中候选.txt 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "No signal state changes."
           else
