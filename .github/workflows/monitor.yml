@@ -1,0 +1,81 @@
+name: Stock Signal Monitor
+
+on:
+  schedule:
+    # GitHub Actions 定时任务可能延迟 5-15 分钟
+    # 北京时间 09:35、10:00、10:30、11:00、11:30、13:05、13:35、14:05、14:35、14:55
+    - cron: "35 1 * * 1-5"
+    - cron: "0 2 * * 1-5"
+    - cron: "30 2 * * 1-5"
+    - cron: "0 3 * * 1-5"
+    - cron: "30 3 * * 1-5"
+    - cron: "5 5 * * 1-5"
+    - cron: "35 5 * * 1-5"
+    - cron: "5 6 * * 1-5"
+    - cron: "35 6 * * 1-5"
+    - cron: "5 7 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制运行，忽略交易时间和数据新鲜度检查"
+        required: false
+        default: "false"
+        type: boolean
+      codes:
+        description: "只检查指定代码，逗号分隔，例如 002078,601816"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stock-monitor
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      PUSH_URL: ${{ secrets.PUSH_URL }}
+      FORCE_RUN: ${{ github.event.inputs.force }}
+      ONLY_CODES: ${{ github.event.inputs.codes }}
+      TDX_RELEASE_URL: ${{ vars.TDX_RELEASE_URL }}
+      TDX_DATA_SOURCE: ${{ vars.TDX_DATA_SOURCE || 'official' }}
+      UPDATE_DAYS: ${{ vars.UPDATE_DAYS || '3' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run monitor
+        run: python monitor.py
+
+      - name: Commit signal records and dedupe state
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add data/signals.csv data/seen.json
+          if git diff --cached --quiet; then
+            echo "No data changes to commit."
+          else
+            git commit -m "chore: update stock signals and dedupe state [skip ci]"
+            git push
+          fi
