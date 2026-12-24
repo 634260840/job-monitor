@@ -23,10 +23,10 @@ import pandas as pd
 import requests
 
 # ============================================================
-# ★★★ 钉钉配置 ★★★
+# 钉钉配置
 # ============================================================
 DEFAULT_DINGTALK_WEBHOOK = "https://oapi.dingtalk.com/robot/send?access_token=f1b5f5d5e2efe419f5287ea436b2e69adef0bb41224a9fdcbb9698b213721a56"
-DEFAULT_DINGTALK_SECRET  = ""      # 加签填 SEC...，否则留空
+DEFAULT_DINGTALK_SECRET  = ""
 DEFAULT_DINGTALK_KEYWORD = "选股"
 
 DINGTALK_WEBHOOK = os.environ.get("DINGTALK_WEBHOOK", "").strip() or DEFAULT_DINGTALK_WEBHOOK
@@ -258,39 +258,46 @@ def process_one(snap_item):
         return None
 
 # ============================================================
-# 增量保存到 data/
+# data/ 增量保存
 # ============================================================
 def save_incremental(result_df, data_dir='data'):
     os.makedirs(data_dir, exist_ok=True)
     signals_path = os.path.join(data_dir, 'stock_pick_signals.csv')
     latest_path  = os.path.join(data_dir, 'stock_pick_latest.csv')
 
+    cols = ['date','code','name','close','换手率']
     if os.path.exists(signals_path):
         try:
             old = pd.read_csv(signals_path, dtype={'code': str})
             old['date'] = pd.to_datetime(old['date'], errors='coerce').dt.strftime('%Y-%m-%d')
             old['code'] = old['code'].astype(str).str.zfill(6)
+            for c in cols:
+                if c not in old.columns: old[c] = np.nan
+            old = old[cols]
         except Exception:
-            old = pd.DataFrame(columns=['date','code','name','close','换手率'])
+            old = pd.DataFrame(columns=cols)
     else:
-        old = pd.DataFrame(columns=['date','code','name','close','换手率'])
+        old = pd.DataFrame(columns=cols)
 
     new = result_df.copy()
     new['date'] = pd.to_datetime(new['date'], errors='coerce').dt.strftime('%Y-%m-%d')
     new['code'] = new['code'].astype(str).str.zfill(6)
+    for c in cols:
+        if c not in new.columns: new[c] = np.nan
+    new = new[cols]
 
     merged = pd.concat([old, new], ignore_index=True)
     merged['date_code'] = merged['date'].astype(str) + '_' + merged['code'].astype(str)
     merged = merged.drop_duplicates(subset=['date_code'], keep='last')
     merged = merged.drop(columns=['date_code'])
-    merged = merged[['date','code','name','close','换手率']].sort_values(['date','code'])
+    merged = merged.sort_values(['date','code']).reset_index(drop=True)
     merged.to_csv(signals_path, index=False, encoding='utf-8-sig')
 
     latest_date = new['date'].max()
     latest_df = merged[merged['date'] == latest_date].sort_values('code')
     latest_df.to_csv(latest_path, index=False, encoding='utf-8-sig')
 
-    print(f"增量写入: {signals_path} 总{len(merged)}行, 最新 {latest_path} {len(latest_df)}行")
+    print(f"增量写入: {signals_path} 总{len(merged)}行, {latest_path} 最新{len(latest_df)}行")
     return merged, latest_df, latest_date
 
 # ============================================================
@@ -370,18 +377,18 @@ def main():
     result = pd.concat(all_signals, ignore_index=True)
     result = result[['date','code','name','close','换手率']].sort_values(['date','code'])
 
-    # 根目录全量（给 artifact 兼容）
+    # 根目录全量（供 artifact）
     result.to_csv('result_all.csv', index=False, encoding='utf-8-sig')
 
-    # data/ 增量保存
+    # data/ 增量
     merged, latest_df, latest_date = save_incremental(result, data_dir='data')
 
-    # 根目录最新
+    # 根目录最新（兼容）
     latest_df.to_csv('result_latest.csv', index=False, encoding='utf-8-sig')
 
     print(f"\n最新交易日 [{latest_date}] 选出 (共 {len(latest_df)} 只):")
     for i, (_, r) in enumerate(latest_df.iterrows(), 1):
-        print(f"{i:3d}. {r['code']}  {r['name']:<12s}  收盘:{r['close']:.2f}")
+        print(f"{i:3d}. {r['code']}  {r['name']:<12s}  收盘:{float(r['close']):.2f}")
 
     lines = [
         f"### {DINGTALK_KEYWORD}信号 · {latest_date}",
