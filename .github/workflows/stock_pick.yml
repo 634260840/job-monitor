@@ -2,20 +2,33 @@ name: 每日主板选股推送钉钉
 
 on:
   schedule:
-    - cron: '30 7 * * 1-5'   # UTC 07:30 = 北京时间 15:30
+    # 北京时间 09:00-15:55 每5分钟触发（UTC 01:00-07:55）
+    # 脚本内部会严格过滤：仅周一至周五 09:30-11:30 / 13:00-15:00 执行
+    - cron: '*/5 1-7 * * 1-5'
   workflow_dispatch:
+    inputs:
+      force_run:
+        description: '非交易时间也强制运行测试'
+        required: false
+        default: '1'
 
 permissions:
   contents: write
 
+concurrency:
+  group: stock-pick-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
 
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 安装 Python
         uses: actions/setup-python@v5
@@ -29,10 +42,12 @@ jobs:
 
       - name: 运行选股并推送钉钉
         env:
+          TZ: Asia/Shanghai
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
           DINGTALK_KEYWORD: 选股
           SEND_IF_EMPTY: "1"
+          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force_run || '0' }}
         run: python stock_pick.py
 
       - name: 上传结果文件（可选）
@@ -47,14 +62,15 @@ jobs:
             data/stock_pick_latest.csv
 
       - name: 提交 data 增量结果
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin main || true
-          git add data/stock_pick_signals.csv data/stock_pick_latest.csv
+          git add data/stock_pick_signals.csv data/stock_pick_latest.csv || true
           if git diff --cached --quiet; then
             echo "没有新变化，跳过 commit"
           else
-            git commit -m "更新选股信号 $(date -u +%Y-%m-%d)"
-            git push
+            git commit -m "更新选股信号 $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')"
+            git pull --rebase origin main || true
+            git push || (git pull --rebase origin main && git push)
           fi
