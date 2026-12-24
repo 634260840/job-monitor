@@ -1,27 +1,48 @@
 # -*- coding: utf-8 -*-
 """
-GitHub Actions 在线选股 + 钉钉推送
-数据源: Baostock（不依赖 pytdx/东财）
-仅沪深主板非ST，只取最近 120 根K线加速
+GitHub Actions 选股 + 钉钉推送（高速多线程版）
+1. 腾讯批量行情接口拿全市场快照（1次HTTP，粗筛）
+2. 粗筛后仅对候选票并发拉腾讯日线（20线程）
+3. 完整通达信公式计算 + 钉钉 Markdown 推送
+依赖: pandas, numpy, requests
 """
-import os, sys, time, json, hmac, base64, hashlib, urllib.parse, traceback
-from datetime import datetime, timedelta
+import os
+import sys
+import time
+import json
+import hmac
+import base64
+import hashlib
+import urllib.parse
+import traceback
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import numpy as np
 import pandas as pd
 import requests
 
-try:
-    import baostock as bs
-except ImportError:
-    bs = None
-
+# ============================================================
+# 配置
+# ============================================================
 DINGTALK_WEBHOOK = os.environ.get("DINGTALK_WEBHOOK", "").strip()
 DINGTALK_SECRET  = os.environ.get("DINGTALK_SECRET", "").strip()
 DINGTALK_KEYWORD = os.environ.get("DINGTALK_KEYWORD", "选股").strip()
 SEND_IF_EMPTY    = os.environ.get("SEND_IF_EMPTY", "1") == "1"
 
-KEEP_BARS = 120  # 只取120根加速（够MA60/KDJ/回踩）
+KEEP_BARS = 260
+MAX_WORKERS = 20   # 并发线程数
+TIMEOUT = 10
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Referer": "https://gu.qq.com/"
+}
+
+# ============================================================
+# 指标函数
+# ============================================================
 def SMA_fast(s, n, m=1): return s.ewm(alpha=m/n, adjust=False).mean()
 def MA(s, n): return s.rolling(n, min_periods=n).mean()
 def LLV(s, n): return s.rolling(n, min_periods=1).min()
@@ -48,6 +69,9 @@ def is_main_board(code: str) -> bool:
     if not code or len(code) != 6 or not code.isdigit(): return False
     return code.startswith(('600','601','603','605','000','001','002','003'))
 
+# ============================================================
+# 公式计算
+# ============================================================
 def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=50):
     C = df['close']; O = df['open']; H = df['high']; L = df['low']; V = df['volume']
     MA5, MA10 = MA(C,5), MA(C,10)
@@ -101,59 +125,149 @@ def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=
         '选股': 选股.values
     })
 
-def bs_login():
-    if bs is None: raise RuntimeError("baostock 未安装")
-    lg = bs.login()
-    if lg.error_code != '0':
-        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
+# ============================================================
+# 1. 腾讯全市场批量快照（粗筛）
+#    接口: http://qt.gtimg.cn/q=sh600000,sz000001,...
+#    一次最多约 60~80 个代码，分批并发
+# ============================================================
+def build_all_main_board_codes():
+    """按号段生成沪深主板候选代码（不依赖外部列表接口，0.1秒）"""
+    codes = []
+    # 沪主板 600000-605999
+    for prefix in ('600', '601', '603', '605'):
+        for i in range(1000):
+            codes.append(f"{prefix}{i:03d}")
+    # 深主板 000/001/002/003
+    for prefix in ('000', '001', '002', '003'):
+        for i in range(1000):
+            codes.append(f"{prefix}{i:03d}")
+    return codes
 
-def bs_logout():
-    try: bs.logout()
-    except: pass
+def to_tencent_symbol(code: str) -> str:
+    return ('sh' if code.startswith('6') else 'sz') + code
 
-def get_stock_list_bs():
-    rs = bs.query_stock_basic()
-    rows = []
-    while (rs.error_code == '0') and rs.next():
-        rows.append(rs.get_row_data())
-    if not rows: return pd.DataFrame(columns=['bs_code','code','name'])
-    df = pd.DataFrame(rows, columns=rs.fields)
-    df = df[df['type'].astype(str) == '1']
-    df = df[df['status'].astype(str) == '1']
-    df['bs_code'] = df['code']
-    df['code'] = df['code'].str.split('.').str[-1]
-    df['name'] = df['code_name']
-    df = df[df['code'].apply(is_main_board)]
-    df['name_u'] = df['name'].astype(str).str.upper()
-    df = df[~df['name_u'].str.contains('ST', na=False)]
-    df = df[~df['name_u'].str.contains('退', na=False)]
-    return df[['bs_code','code','name']].drop_duplicates()
-
-def fetch_daily_bs(bs_code: str):
-    end_date = datetime.now().strftime('%Y-%m-%d')
-    start_date = (datetime.now() - timedelta(days=220)).strftime('%Y-%m-%d')
-    rs = bs.query_history_k_data_plus(
-        bs_code, "date,open,high,low,close,volume",
-        start_date=start_date, end_date=end_date,
-        frequency="d", adjustflag="2"
-    )
-    if rs.error_code != '0': return None
-    rows = []
-    while rs.next(): rows.append(rs.get_row_data())
-    if not rows: return None
-    df = pd.DataFrame(rows, columns=rs.fields)
-    out = pd.DataFrame({
-        'date': pd.to_datetime(df['date'], errors='coerce'),
-        'open': pd.to_numeric(df['open'], errors='coerce'),
-        'high': pd.to_numeric(df['high'], errors='coerce'),
-        'low':  pd.to_numeric(df['low'], errors='coerce'),
-        'close': pd.to_numeric(df['close'], errors='coerce'),
-        'volume': pd.to_numeric(df['volume'], errors='coerce'),
-    }).dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
-    if len(out) < 60: return None
-    if len(out) > KEEP_BARS: out = out.iloc[-KEEP_BARS:].reset_index(drop=True)
+def fetch_snapshot_batch(codes_batch):
+    """腾讯批量快照，返回 {code: dict}"""
+    syms = ','.join(to_tencent_symbol(c) for c in codes_batch)
+    url = f"http://qt.gtimg.cn/q={syms}"
+    out = {}
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        r.encoding = 'gbk'
+        text = r.text
+        for line in text.strip().split('\n'):
+            if '="' not in line: continue
+            key, val = line.split('="', 1)
+            val = val.rstrip('";')
+            parts = val.split('~')
+            if len(parts) < 50: continue
+            code = key.split('_')[-1][2:]  # sh600000 -> 600000
+            name = parts[1].strip()
+            price = float(parts[3]) if parts[3] else 0.0
+            pre_close = float(parts[4]) if parts[4] else 0.0
+            pct = float(parts[32]) if len(parts) > 32 and parts[32] else 0.0
+            vol_hand = float(parts[6]) if parts[6] else 0.0  # 手
+            float_mv = float(parts[44]) if len(parts) > 44 and parts[44] else 0.0  # 亿
+            turn = float(parts[38]) if len(parts) > 38 and parts[38] else 0.0  # 换手率
+            out[code] = {
+                'code': code, 'name': name, 'price': price,
+                'pre_close': pre_close, 'pct': pct,
+                'vol_hand': vol_hand, 'float_mv': float_mv, 'turn': turn
+            }
+    except Exception:
+        pass
     return out
 
+def get_all_snapshots(codes):
+    batches = [codes[i:i+60] for i in range(0, len(codes), 60)]
+    snap = {}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futs = [ex.submit(fetch_snapshot_batch, b) for b in batches]
+        for fut in as_completed(futs):
+            try:
+                snap.update(fut.result())
+            except Exception:
+                pass
+    return snap
+
+# ============================================================
+# 2. 腾讯日线（前复权）
+#    https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh600000,day,,,260,qfq
+# ============================================================
+def fetch_daily_tx(code: str):
+    sym = to_tencent_symbol(code)
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{KEEP_BARS},qfq"
+    for _ in range(2):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            js = r.json()
+            data = js.get('data', {}).get(sym, {})
+            klines = data.get('qfqday') or data.get('day')
+            if not klines:
+                return None
+            rows = []
+            for k in klines:
+                # [date, open, close, high, low, volume(手)]
+                if len(k) < 6: continue
+                rows.append((
+                    pd.to_datetime(k[0], errors='coerce'),
+                    float(k[1]), float(k[3]), float(k[4]), float(k[2]),
+                    float(k[5])
+                ))
+            df = pd.DataFrame(rows, columns=['date','open','high','low','close','volume'])
+            df = df.dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
+            if len(df) < 60: return None
+            if len(df) > KEEP_BARS:
+                df = df.iloc[-KEEP_BARS:].reset_index(drop=True)
+            return df
+        except Exception:
+            time.sleep(0.2)
+    return None
+
+# ============================================================
+# 3. 粗筛规则（用快照先过滤大部分）
+# ============================================================
+def rough_filter(snap_item):
+    name = snap_item['name']
+    price = snap_item['price']
+    pct = snap_item['pct']
+    turn = snap_item['turn']
+    float_mv = snap_item['float_mv']
+
+    if price <= 2: return False
+    if 'ST' in name.upper() or '退' in name: return False
+    # 公式要求当天 C/REF(C,1)>1.015，即涨幅>1.5%
+    if pct <= 1.5: return False
+    # 换手 <8%
+    if turn <= 0 or turn >= 8: return False
+    # 流通市值过滤（剔除极小/极大，可放宽）
+    if float_mv <= 10 or float_mv > 5000: return False
+    return True
+
+# ============================================================
+# 4. 单票完整计算
+# ============================================================
+def process_one(snap_item):
+    code = snap_item['code']
+    name = snap_item['name']
+    try:
+        df = fetch_daily_tx(code)
+        if df is None: return None
+        # 腾讯 volume 单位是手 -> 转股用于换手，但公式里量比不受影响
+        df['volume'] = df['volume'] * 100.0
+        res = calc_signals(df, name, code, capital=0)
+        picks = res[res['选股'] == True][['date','close','换手率']].copy()
+        if len(picks) == 0: return None
+        picks['code'] = code
+        picks['name'] = name
+        picks['换手率'] = snap_item['turn']  # 用快照实时换手
+        return picks
+    except Exception:
+        return None
+
+# ============================================================
+# 5. 钉钉
+# ============================================================
 def send_dingtalk(title, markdown_text):
     if not DINGTALK_WEBHOOK:
         print("[钉钉] 未配置 DINGTALK_WEBHOOK，跳过")
@@ -178,57 +292,82 @@ def send_dingtalk(title, markdown_text):
     except Exception as e:
         print(f"[钉钉] 异常: {e}")
 
+# ============================================================
+# 6. 主流程
+# ============================================================
 def main():
     t0 = time.time()
     print("时间:", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     print("Webhook 是否配置:", bool(DINGTALK_WEBHOOK), "Secret 是否配置:", bool(DINGTALK_SECRET))
-    bs_login()
-    try:
-        stocks = get_stock_list_bs()
-        print(f"主板非ST股票数: {len(stocks)}")
-        if stocks.empty:
-            send_dingtalk("失败", "### 选股\nBaostock 股票列表为空")
-            return
-        all_signals = []; done = 0; ok = 0; total = len(stocks)
-        for _, row in stocks.iterrows():
-            done += 1
-            code = row['code']; name = row['name']; bs_code = row['bs_code']
-            try:
-                df = fetch_daily_bs(bs_code)
-                if df is not None:
-                    res = calc_signals(df, name, code, capital=0)
-                    picks = res[res['选股'] == True][['date','close','换手率']].copy()
-                    if len(picks):
-                        picks['code'] = code; picks['name'] = name
-                        all_signals.append(picks); ok += 1
-            except Exception:
-                pass
-            if done % 200 == 0 or done == total:
-                print(f"进度: {done}/{total} 信号票: {ok} 耗时: {time.time()-t0:.1f}s", flush=True)
-    finally:
-        bs_logout()
 
-    print(f"扫描完成，耗时 {time.time()-t0:.1f}s，信号票 {ok}")
-    if not all_signals:
+    print("生成主板代码...")
+    codes = build_all_main_board_codes()
+    print(f"候选代码数: {len(codes)}")
+
+    print("拉取腾讯批量快照...")
+    snap = get_all_snapshots(codes)
+    print(f"有效快照数: {len(snap)}，耗时 {time.time()-t0:.1f}s")
+
+    # 粗筛
+    candidates = [v for v in snap.values() if rough_filter(v)]
+    print(f"粗筛后候选: {len(candidates)}，耗时 {time.time()-t0:.1f}s")
+
+    if not candidates:
+        print("粗筛后无候选")
         if SEND_IF_EMPTY:
             send_dingtalk("无信号", f"### {DINGTALK_KEYWORD}\n今日无选出标的")
         return
+
+    # 并发拉日线 + 算指标
+    all_signals = []
+    ok = 0
+    done = 0
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futs = {ex.submit(process_one, c): c for c in candidates}
+        for fut in as_completed(futs):
+            done += 1
+            try:
+                picks = fut.result()
+                if picks is not None and len(picks):
+                    all_signals.append(picks)
+                    ok += 1
+            except Exception:
+                pass
+            if done % 50 == 0 or done == len(candidates):
+                print(f"日线进度: {done}/{len(candidates)} 信号票:{ok} 耗时:{time.time()-t0:.1f}s", flush=True)
+
+    print(f"计算完成，耗时 {time.time()-t0:.1f}s，信号票 {ok}")
+
+    if not all_signals:
+        print("无信号")
+        if SEND_IF_EMPTY:
+            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD}\n今日无选出标的")
+        return
+
     result = pd.concat(all_signals, ignore_index=True)
     result = result[['date','code','name','close','换手率']].sort_values(['date','code'])
     result.to_csv('result_all.csv', index=False, encoding='utf-8-sig')
+
     latest_date = result['date'].max()
     latest_df = result[result['date'] == latest_date].sort_values('code')
     latest_df.to_csv('result_latest.csv', index=False, encoding='utf-8-sig')
 
-    print(f"\n最新交易日 [{latest_date.strftime('%Y-%m-%d')}] 选出 (共 {len(latest_df)} 只):")
+    print("\n" + "="*60)
+    print(f"最新交易日 [{latest_date.strftime('%Y-%m-%d')}] 选出 (共 {len(latest_df)} 只):")
     for i, (_, r) in enumerate(latest_df.iterrows(), 1):
         print(f"{i:3d}. {r['code']}  {r['name']:<12s}  收盘:{r['close']:.2f}")
 
-    lines = [f"### {DINGTALK_KEYWORD}信号 · {latest_date.strftime('%Y-%m-%d')}",
-             f"> 沪深主板非ST | 共 **{len(latest_df)}** 只", "",
-             "| 代码 | 名称 | 收盘 |", "|---|---|---|"]
+    lines = [
+        f"### {DINGTALK_KEYWORD}信号 · {latest_date.strftime('%Y-%m-%d')}",
+        f"> 沪深主板非ST | 共 **{len(latest_df)}** 只",
+        "",
+        "| 代码 | 名称 | 收盘 | 换手率 |",
+        "|---|---|---|---|",
+    ]
     for _, r in latest_df.iterrows():
-        lines.append(f"| {r['code']} | {r['name']} | {r['close']:.2f} |")
+        th = r['换手率']
+        th_s = f"{th:.2f}%" if pd.notna(th) else "-"
+        lines.append(f"| {r['code']} | {r['name']} | {r['close']:.2f} | {th_s} |")
     lines.append("")
     lines.append("完整历史: Actions 产物 `result_all.csv`")
     send_dingtalk(f"{latest_date.strftime('%Y-%m-%d')} 选股", "\n".join(lines))
