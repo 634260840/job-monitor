@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-GitHub Actions 高速选股 + 钉钉推送
+GitHub Actions 高速选股 + 钉钉推送 + data/增量CSV
 - 腾讯批量快照粗筛 + 20线程并发拉腾讯日线
-- 钉钉 Webhook 支持环境变量或代码内默认值
-依赖: pandas, numpy, requests
+- 结果增量写入 data/stock_pick_signals.csv（按 date+code 去重）
+- 最新一日写 data/stock_pick_latest.csv
+- 钉钉 Markdown 推送
 """
 import os
 import sys
@@ -24,17 +25,13 @@ import requests
 # ============================================================
 # ★★★ 钉钉配置 ★★★
 # ============================================================
-# 优先读 GitHub Secrets/环境变量；没有则用下面默认值
 DEFAULT_DINGTALK_WEBHOOK = "https://oapi.dingtalk.com/robot/send?access_token=f1b5f5d5e2efe419f5287ea436b2e69adef0bb41224a9fdcbb9698b213721a56"
-DEFAULT_DINGTALK_SECRET  = ""      # 如果机器人开了加签，填 SEC...；没开留空
+DEFAULT_DINGTALK_SECRET  = ""      # 加签填 SEC...，否则留空
 DEFAULT_DINGTALK_KEYWORD = "选股"
 
-DINGTALK_WEBHOOK = (os.environ.get("DINGTALK_WEBHOOK", "").strip()
-                    or DEFAULT_DINGTALK_WEBHOOK)
-DINGTALK_SECRET  = (os.environ.get("DINGTALK_SECRET", "").strip()
-                    or DEFAULT_DINGTALK_SECRET)
-DINGTALK_KEYWORD = (os.environ.get("DINGTALK_KEYWORD", "").strip()
-                    or DEFAULT_DINGTALK_KEYWORD)
+DINGTALK_WEBHOOK = os.environ.get("DINGTALK_WEBHOOK", "").strip() or DEFAULT_DINGTALK_WEBHOOK
+DINGTALK_SECRET  = os.environ.get("DINGTALK_SECRET", "").strip()  or DEFAULT_DINGTALK_SECRET
+DINGTALK_KEYWORD = os.environ.get("DINGTALK_KEYWORD", "").strip() or DEFAULT_DINGTALK_KEYWORD
 SEND_IF_EMPTY    = os.environ.get("SEND_IF_EMPTY", "1") == "1"
 
 KEEP_BARS = 260
@@ -133,7 +130,7 @@ def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=
     })
 
 # ============================================================
-# 腾讯批量快照粗筛
+# 腾讯批量快照
 # ============================================================
 def build_all_main_board_codes():
     codes = []
@@ -261,6 +258,42 @@ def process_one(snap_item):
         return None
 
 # ============================================================
+# 增量保存到 data/
+# ============================================================
+def save_incremental(result_df, data_dir='data'):
+    os.makedirs(data_dir, exist_ok=True)
+    signals_path = os.path.join(data_dir, 'stock_pick_signals.csv')
+    latest_path  = os.path.join(data_dir, 'stock_pick_latest.csv')
+
+    if os.path.exists(signals_path):
+        try:
+            old = pd.read_csv(signals_path, dtype={'code': str})
+            old['date'] = pd.to_datetime(old['date'], errors='coerce').dt.strftime('%Y-%m-%d')
+            old['code'] = old['code'].astype(str).str.zfill(6)
+        except Exception:
+            old = pd.DataFrame(columns=['date','code','name','close','换手率'])
+    else:
+        old = pd.DataFrame(columns=['date','code','name','close','换手率'])
+
+    new = result_df.copy()
+    new['date'] = pd.to_datetime(new['date'], errors='coerce').dt.strftime('%Y-%m-%d')
+    new['code'] = new['code'].astype(str).str.zfill(6)
+
+    merged = pd.concat([old, new], ignore_index=True)
+    merged['date_code'] = merged['date'].astype(str) + '_' + merged['code'].astype(str)
+    merged = merged.drop_duplicates(subset=['date_code'], keep='last')
+    merged = merged.drop(columns=['date_code'])
+    merged = merged[['date','code','name','close','换手率']].sort_values(['date','code'])
+    merged.to_csv(signals_path, index=False, encoding='utf-8-sig')
+
+    latest_date = new['date'].max()
+    latest_df = merged[merged['date'] == latest_date].sort_values('code')
+    latest_df.to_csv(latest_path, index=False, encoding='utf-8-sig')
+
+    print(f"增量写入: {signals_path} 总{len(merged)}行, 最新 {latest_path} {len(latest_df)}行")
+    return merged, latest_df, latest_date
+
+# ============================================================
 # 钉钉
 # ============================================================
 def send_dingtalk(title, markdown_text):
@@ -336,18 +369,22 @@ def main():
 
     result = pd.concat(all_signals, ignore_index=True)
     result = result[['date','code','name','close','换手率']].sort_values(['date','code'])
+
+    # 根目录全量（给 artifact 兼容）
     result.to_csv('result_all.csv', index=False, encoding='utf-8-sig')
 
-    latest_date = result['date'].max()
-    latest_df = result[result['date'] == latest_date].sort_values('code')
+    # data/ 增量保存
+    merged, latest_df, latest_date = save_incremental(result, data_dir='data')
+
+    # 根目录最新
     latest_df.to_csv('result_latest.csv', index=False, encoding='utf-8-sig')
 
-    print(f"\n最新交易日 [{latest_date.strftime('%Y-%m-%d')}] 选出 (共 {len(latest_df)} 只):")
+    print(f"\n最新交易日 [{latest_date}] 选出 (共 {len(latest_df)} 只):")
     for i, (_, r) in enumerate(latest_df.iterrows(), 1):
         print(f"{i:3d}. {r['code']}  {r['name']:<12s}  收盘:{r['close']:.2f}")
 
     lines = [
-        f"### {DINGTALK_KEYWORD}信号 · {latest_date.strftime('%Y-%m-%d')}",
+        f"### {DINGTALK_KEYWORD}信号 · {latest_date}",
         f"> 沪深主板非ST | 共 **{len(latest_df)}** 只",
         "",
         "| 代码 | 名称 | 收盘 | 换手率 |",
@@ -355,11 +392,11 @@ def main():
     ]
     for _, r in latest_df.iterrows():
         th = r['换手率']
-        th_s = f"{th:.2f}%" if pd.notna(th) else "-"
-        lines.append(f"| {r['code']} | {r['name']} | {r['close']:.2f} | {th_s} |")
+        th_s = f"{float(th):.2f}%" if pd.notna(th) else "-"
+        lines.append(f"| {r['code']} | {r['name']} | {float(r['close']):.2f} | {th_s} |")
     lines.append("")
-    lines.append("完整历史: Actions 产物 `result_all.csv`")
-    send_dingtalk(f"{latest_date.strftime('%Y-%m-%d')} 选股", "\n".join(lines))
+    lines.append("完整历史: 仓库 `data/stock_pick_signals.csv`")
+    send_dingtalk(f"{latest_date} 选股", "\n".join(lines))
 
 if __name__ == '__main__':
     try:
