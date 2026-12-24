@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import base64
 import csv
 import hashlib
 import hmac
@@ -62,6 +63,15 @@ HEADERS = {
     "Referer": "https://finance.sina.com.cn/",
 }
 
+SINA_API = (
+    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+    "Market_Center.getHQNodeData"
+)
+SINA_COUNT_API = (
+    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+    "Market_Center.getHQNodeStockCount"
+)
+
 
 def num(value, default=None):
     if value is None:
@@ -98,6 +108,7 @@ def market(code):
 
 
 def tdx_file(code):
+    """优先标准目录；实际存在性由 find_tdx_file 兼容多层目录。"""
     return (
         TDX_DIR
         / "vipdoc"
@@ -105,6 +116,19 @@ def tdx_file(code):
         / "lday"
         / f"{market(code)}{code}.day"
     )
+
+
+def find_tdx_file(code):
+    standard = tdx_file(code)
+    if standard.exists():
+        return standard
+
+    matches = list(TDX_DIR.rglob(f"{market(code)}{code}.day"))
+    if matches:
+        return matches[0]
+
+    matches = list(TDX_DIR.rglob(f"{code}.day"))
+    return matches[0] if matches else standard
 
 
 def read_json(path, default):
@@ -146,7 +170,7 @@ def download_tdx():
     marker = TDX_DIR / ".ready"
 
     if marker.exists() and (
-        tdx_file("600000").exists() or tdx_file("000001").exists()
+        find_tdx_file("600000").exists() or find_tdx_file("000001").exists()
     ):
         print("[INFO] 通达信数据已存在")
         return True
@@ -163,7 +187,7 @@ def download_tdx():
             TDX_URL,
             headers=HEADERS,
             stream=True,
-            timeout=(15, 120),
+            timeout=(15, 180),
         ) as resp:
             resp.raise_for_status()
             with zip_path.open("wb") as f:
@@ -238,43 +262,77 @@ def parse_day(path):
     return rows
 
 
+def fetch_sina_count(node):
+    try:
+        resp = requests.get(
+            SINA_COUNT_API,
+            params={"node": node},
+            headers=HEADERS,
+            timeout=15,
+        )
+        text = resp.text.strip().strip('"')
+        return int(text)
+    except Exception as exc:
+        print(f"[WARN] 新浪总数查询失败 {node}: {exc}")
+        return None
+
+
+def fetch_sina_page(node, page, page_size=100):
+    params = {
+        "page": page,
+        "num": page_size,
+        "sort": "symbol",
+        "asc": 1,
+        "node": node,
+        "symbol": "",
+        "_s_r_a": "page",
+    }
+
+    last_error = ""
+
+    for attempt in range(3):
+        try:
+            resp = requests.get(
+                SINA_API,
+                params=params,
+                headers=HEADERS,
+                timeout=15,
+            )
+
+            text = resp.text.strip()
+            if not text.startswith("["):
+                last_error = text[:160]
+                time.sleep(0.6 * (attempt + 1))
+                continue
+
+            return json.loads(text)
+        except Exception as exc:
+            last_error = str(exc)
+            time.sleep(0.6 * (attempt + 1))
+
+    raise ValueError(last_error or "empty response")
+
+
 def fetch_sina_universe():
+    """使用 hs_a 全市场节点；新浪每页最多返回 100 条。"""
     result = {}
-    url = (
-        "https://vip.stock.finance.sina.com.cn/quotes_service/api/"
-        "json_v2.php/Market_Center.getHQNodeData"
-    )
+    nodes = ["hs_a", "sh_a", "sz_a"]
+    page_size = 100
 
-    for node in ("sh_a", "sz_a"):
-        for page in range(1, 80):
-            params = {
-                "page": page,
-                "num": 1000,
-                "sort": "symbol",
-                "asc": 1,
-                "node": node,
-                "symbol": "",
-                "_s_r_a": "page",
-            }
+    for node in nodes:
+        node_count = fetch_sina_count(node)
+        max_pages = 200
+        if node_count:
+            max_pages = min(200, (node_count // page_size) + 3)
 
+        print(f"[INFO] 新浪节点 {node}，总数约 {node_count}")
+
+        empty_streak = 0
+
+        for page in range(1, max_pages + 1):
             try:
-                resp = requests.get(
-                    url,
-                    params=params,
-                    headers=HEADERS,
-                    timeout=15,
-                )
+                items = fetch_sina_page(node, page, page_size)
 
-                text = resp.text.strip()
-
-                if not text.startswith("["):
-                    print(
-                        f"[WARN] 新浪 {node} 第 {page} 页非 JSON："
-                        f"{text[:120]}"
-                    )
-                    break
-
-                items = json.loads(text)
                 if not items:
                     break
 
@@ -299,30 +357,28 @@ def fetch_sina_universe():
                         "source": "sina",
                     }
 
-                if len(items) < 1000:
+                if len(items) < page_size:
                     break
 
-                time.sleep(0.15)
+                empty_streak = 0
+                time.sleep(0.08)
 
             except Exception as exc:
                 print(f"[WARN] 新浪 {node} 第 {page} 页失败：{exc}")
-                break
+                # hs_a 偶发空页时，仍继续后续页码；后续 sh_a/sz_a 会补数据。
+                time.sleep(0.5)
 
     print(f"[INFO] 新浪股票池：{len(result)} 只")
     return result
 
 
 def fetch_tdx_universe():
-    """通达信本地文件兜底。"""
+    """通达信本地文件兜底，递归查找，兼容不同解压目录。"""
     result = {}
 
     try:
-        for prefix in ("sh", "sz"):
-            directory = TDX_DIR / "vipdoc" / prefix / "lday"
-            if not directory.exists():
-                continue
-
-            for path in directory.glob(f"{prefix}*.day"):
+        for pattern in ("sh*.day", "sz*.day"):
+            for path in TDX_DIR.rglob(pattern):
                 code = code6(path.stem[2:])
 
                 if not is_main_board(code):
@@ -338,6 +394,21 @@ def fetch_tdx_universe():
                     "controller": "",
                     "source": "tdx_file",
                 }
+
+        # 某些压缩包可能是纯 6 位文件名
+        for path in TDX_DIR.rglob("*.day"):
+            code = code6(path.stem)
+            if code and is_main_board(code):
+                result.setdefault(code, {
+                    "code": code,
+                    "name": "",
+                    "price": None,
+                    "turnover": None,
+                    "industry": "",
+                    "company_type": "",
+                    "controller": "",
+                    "source": "tdx_file",
+                })
 
     except Exception as exc:
         print(f"[WARN] 通达信股票池兜底失败：{exc}")
@@ -375,8 +446,14 @@ def fetch_universe():
 
     universe = fetch_sina_universe()
 
-    if len(universe) < 500:
+    # 新浪偶发空页时，通达信文件池负责补齐；通达信存在时也会补名称以外的代码。
+    if len(universe) < 2500:
         print("[INFO] 新浪股票池数量不足，使用通达信本地文件兜底")
+        tdx_universe = fetch_tdx_universe()
+        tdx_universe.update(universe)
+        universe = tdx_universe
+    else:
+        # 即使新浪数量正常，也合并通达信中可能漏掉的代码。
         tdx_universe = fetch_tdx_universe()
         tdx_universe.update(universe)
         universe = tdx_universe
@@ -730,9 +807,7 @@ def dingtalk_sign(secret, timestamp):
         hashlib.sha256,
     ).digest()
 
-    return quote_plus(
-        __import__("base64").b64encode(digest).decode("utf-8")
-    )
+    return quote_plus(base64.b64encode(digest).decode("utf-8"))
 
 
 def send_dingtalk(items, run_time):
@@ -846,14 +921,14 @@ def main():
 
     tdx_ok = download_tdx()
 
-    quotes = fetch_tencent_quotes(codes[:1500])
+    quote_limit = len(codes) if ONLY_CODES else 1500
+    quotes = fetch_tencent_quotes(codes[:quote_limit])
 
-    if ONLY_CODES:
-        for code in codes:
-            if not valid_quote(quotes.get(code)):
-                quote = fetch_sina_quote(code)
-                if quote:
-                    quotes[code] = quote
+    for code in codes[:quote_limit]:
+        if not valid_quote(quotes.get(code)):
+            quote = fetch_sina_quote(code)
+            if quote:
+                quotes[code] = quote
 
     seen = read_json(SEEN_JSON, {})
     if not isinstance(seen, dict):
@@ -900,9 +975,9 @@ def main():
         rows = []
 
         if tdx_ok:
-            rows = parse_day(tdx_file(code))
+            rows = parse_day(find_tdx_file(code))
 
-        if not rows and ALLOW_ONLINE and ONLY_CODES:
+        if not rows and ALLOW_ONLINE and (ONLY_CODES or not tdx_ok):
             rows = online_kline(code)
 
         result = detect_signal(rows, quote)
