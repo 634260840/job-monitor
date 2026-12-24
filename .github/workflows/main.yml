@@ -1,4 +1,4 @@
-name: job-monitor
+name: 工作监控
 
 on:
   schedule:
