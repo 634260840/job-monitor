@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 运行缓存和下载数据
+data/cache/
+data/tdx/
+data/raw/
+*.tmp
+*.zip
+
+# 本地敏感配置
+.env
+.env.local
+*.local
+
+# 系统文件
+.DS_Store
+Thumbs.db
