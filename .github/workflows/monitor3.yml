@@ -1,4 +1,4 @@
-name: 小韩MA买入监控
+name: 小韩MA买入监控3
 
 on:
   workflow_dispatch:
