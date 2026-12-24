@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-GitHub Actions 在线选股 + 钉钉推送
-数据源: akshare (东方财富日线 + 股票列表/名称/流通股本 + 财务快照)
-筛选: 仅沪深主板非ST (600/601/603/605, 000/001/002/003)
-输出: 控制台打印 + result_latest.csv + 推送钉钉
-环境变量:
-  DINGTALK_WEBHOOK (必须)
-  DINGTALK_SECRET  (可选，加签用)
+GitHub Actions 在线选股 + 钉钉推送（避开东方财富限流版）
+数据源: 新浪/腾讯 (akshare)
+- 股票列表: stock_info_a_code_name / stock_zh_a_spot (新浪)
+- 日线: stock_zh_a_daily (新浪) 或 stock_zh_a_hist_tx (腾讯)
+筛选: 仅沪深主板非ST
 """
 import os
 import sys
@@ -14,6 +12,7 @@ import time
 import json
 import hmac
 import base64
+import random
 import hashlib
 import urllib.parse
 import traceback
@@ -23,22 +22,21 @@ import numpy as np
 import pandas as pd
 import requests
 import akshare as ak
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ============================================================
-# 配置（从 GitHub Secrets / 环境变量读）
+# 配置
 # ============================================================
 DINGTALK_WEBHOOK = os.environ.get("DINGTALK_WEBHOOK", "").strip()
 DINGTALK_SECRET  = os.environ.get("DINGTALK_SECRET", "").strip()
 DINGTALK_KEYWORD = os.environ.get("DINGTALK_KEYWORD", "选股").strip()
 SEND_IF_EMPTY    = os.environ.get("SEND_IF_EMPTY", "1") == "1"
 
-# 最多检查最近多少根K线（260 足够算 MA60 + 回踩 + KDJ）
 KEEP_BARS = 260
-# 并发抓日线的线程数（akshare 内部 requests，用线程池控制）
-MAX_WORKERS = 8
+MAX_WORKERS = 6   # 降低并发防限流
 
 # ============================================================
-# 指标函数
+# 指标函数（同前）
 # ============================================================
 def SMA_fast(s, n, m=1):
     return s.ewm(alpha=m/n, adjust=False).mean()
@@ -65,18 +63,15 @@ def safe_div(a, b):
     b2 = b.replace(0, np.nan) if isinstance(b, pd.Series) else b
     return a / b2
 
-# ============================================================
-# 主板过滤
-# ============================================================
 def is_main_board(code: str) -> bool:
     if not code or len(code) != 6 or not code.isdigit():
         return False
     return code.startswith(('600','601','603','605','000','001','002','003'))
 
 # ============================================================
-# 指标计算（与通达信公式一致）
+# 指标计算
 # ============================================================
-def calc_signals(df, name, code, capital, net_profit=1, revenue=1, debt_ratio=50):
+def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=50):
     C = df['close']; O = df['open']; H = df['high']; L = df['low']; V = df['volume']
     MA5, MA10 = MA(C,5), MA(C,10)
     MA20, MA30, MA60 = MA(C,20), MA(C,30), MA(C,60)
@@ -110,7 +105,6 @@ def calc_signals(df, name, code, capital, net_profit=1, revenue=1, debt_ratio=50
     量 = (V > MAV5*0.8) & (V < MAV20*2.5) & (V/REF(V,1) > 1.05)
 
     if capital and capital > 0:
-        # akshare 成交量单位通常是手，1手=100股；流通股本单位股
         换手_ser = (V * 100.0) / capital * 100
         换手 = 换手_ser < 8
     else:
@@ -131,79 +125,92 @@ def calc_signals(df, name, code, capital, net_profit=1, revenue=1, debt_ratio=50
     })
 
 # ============================================================
-# 获取股票列表（名称 + 流通股本）
+# 股票列表：多源兜底，避开东财 push2
 # ============================================================
 def get_stock_list():
-    """
-    使用东方财富股票列表，包含: 代码/名称/流通市值/总市值等
-    """
+    # 源1: 新浪 stock_info_a_code_name（代码+名称）
+    try:
+        df = ak.stock_info_a_code_name()
+        if df is not None and not df.empty:
+            df = df.rename(columns={'code':'code','name':'name'})
+            df['code'] = df['code'].astype(str).str.zfill(6)
+            df = df[df['code'].apply(is_main_board)]
+            df['name_u'] = df['name'].astype(str).str.upper()
+            df = df[~df['name_u'].str.contains('ST', na=False)]
+            df = df[~df['name_u'].str.contains('退', na=False)]
+            if len(df) > 500:
+                print(f"[列表] 新浪源成功: {len(df)} 只主板非ST")
+                return df[['code','name']].drop_duplicates()
+    except Exception as e:
+        print(f"[列表] 新浪 stock_info_a_code_name 失败: {e}")
+
+    # 源2: 东财 spot（可能限流，放后面兜底）
     try:
         df = ak.stock_zh_a_spot_em()
+        if df is not None and not df.empty:
+            df = df.rename(columns={'代码':'code','名称':'name'})
+            df['code'] = df['code'].astype(str).str.zfill(6)
+            df = df[df['code'].apply(is_main_board)]
+            df['name_u'] = df['name'].astype(str).str.upper()
+            df = df[~df['name_u'].str.contains('ST', na=False)]
+            df = df[~df['name_u'].str.contains('退', na=False)]
+            print(f"[列表] 东财源成功: {len(df)} 只")
+            return df[['code','name']].drop_duplicates()
     except Exception as e:
-        print("获取 stock_zh_a_spot_em 失败:", e)
-        return pd.DataFrame()
+        print(f"[列表] 东财源失败: {e}")
 
+    return pd.DataFrame(columns=['code','name'])
+
+# ============================================================
+# 日线：优先新浪，失败转腾讯
+# ============================================================
+def fetch_daily_sina(code: str):
+    # 新浪日线需要带市场前缀 sh/sz
+    symbol = ('sh' if code.startswith('6') else 'sz') + code
+    df = ak.stock_zh_a_daily(symbol=symbol, adjust="qfq")
     if df is None or df.empty:
-        return pd.DataFrame()
+        return None
+    # 新浪返回列: date open high low close volume amount outstanding_share turnover
+    if 'date' not in df.columns:
+        return None
+    out = pd.DataFrame({
+        'date': pd.to_datetime(df['date'], errors='coerce'),
+        'open': pd.to_numeric(df['open'], errors='coerce'),
+        'high': pd.to_numeric(df['high'], errors='coerce'),
+        'low':  pd.to_numeric(df['low'], errors='coerce'),
+        'close': pd.to_numeric(df['close'], errors='coerce'),
+        'volume': pd.to_numeric(df['volume'], errors='coerce'),
+    }).dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
+    return out
 
-    df = df.rename(columns={
-        '代码': 'code', '名称': 'name',
-        '最新价': 'price', '流通市值': 'float_mv',
-        '总市值': 'total_mv'
-    })
-    need = ['code', 'name', 'price']
-    for c in need:
-        if c not in df.columns:
-            return pd.DataFrame()
+def fetch_daily_tx(code: str):
+    symbol = ('sh' if code.startswith('6') else 'sz') + code
+    df = ak.stock_zh_a_hist_tx(symbol=symbol, adjust="qfq")
+    if df is None or df.empty:
+        return None
+    # 腾讯返回: date open close high low amount
+    out = pd.DataFrame({
+        'date': pd.to_datetime(df['date'], errors='coerce'),
+        'open': pd.to_numeric(df['open'], errors='coerce'),
+        'high': pd.to_numeric(df['high'], errors='coerce'),
+        'low':  pd.to_numeric(df['low'], errors='coerce'),
+        'close': pd.to_numeric(df['close'], errors='coerce'),
+        'volume': pd.to_numeric(df.get('amount', 0), errors='coerce'),
+    }).dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
+    return out
 
-    df['code'] = df['code'].astype(str).str.zfill(6)
-    # 仅主板
-    df = df[df['code'].apply(is_main_board)]
-    # 去ST/退
-    df['name_u'] = df['name'].astype(str).str.upper()
-    df = df[~df['name_u'].str.contains('ST', na=False)]
-    df = df[~df['name_u'].str.contains('退', na=False)]
-    return df[['code', 'name']].drop_duplicates()
-
-# ============================================================
-# 拉取单票日线（前复权）
-# ============================================================
 def fetch_daily(code: str):
-    """
-    akshare 日线接口: stock_zh_a_hist
-    返回 date/open/high/low/close/volume
-    """
-    end_date = datetime.now().strftime('%Y%m%d')
-    start_date = (datetime.now() - pd.Timedelta(days=500)).strftime('%Y%m%d')
-    for _ in range(2):  # 简单重试
+    time.sleep(random.uniform(0.1, 0.3))  # 防限流
+    for fn in (fetch_daily_sina, fetch_daily_tx):
         try:
-            df = ak.stock_zh_a_hist(
-                symbol=code, period="daily",
-                start_date=start_date, end_date=end_date,
-                adjust="qfq"
-            )
-            if df is None or df.empty:
-                return None
-            df = df.rename(columns={
-                '日期': 'date', '开盘': 'open', '收盘': 'close',
-                '最高': 'high', '最低': 'low', '成交量': 'volume'
-            })
-            out = pd.DataFrame({
-                'date': pd.to_datetime(df['date'], errors='coerce'),
-                'open': pd.to_numeric(df['open'], errors='coerce'),
-                'high': pd.to_numeric(df['high'], errors='coerce'),
-                'low':  pd.to_numeric(df['low'], errors='coerce'),
-                'close': pd.to_numeric(df['close'], errors='coerce'),
-                'volume': pd.to_numeric(df['volume'], errors='coerce'),
-            }).dropna(subset=['date','close'])
-            out = out.sort_values('date').reset_index(drop=True)
-            if len(out) < 60:
-                return None
-            if len(out) > KEEP_BARS:
-                out = out.iloc[-KEEP_BARS:].reset_index(drop=True)
-            return out
+            out = fn(code)
+            if out is not None and len(out) >= 60:
+                if len(out) > KEEP_BARS:
+                    out = out.iloc[-KEEP_BARS:].reset_index(drop=True)
+                return out
         except Exception:
-            time.sleep(0.5)
+            time.sleep(random.uniform(0.3, 0.8))
+            continue
     return None
 
 # ============================================================
@@ -215,8 +222,7 @@ def process_one(code_name):
         df = fetch_daily(code)
         if df is None:
             return None
-        # 云端不强制财务/流通股本，用默认放宽（与本地一致）
-        res = calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=50)
+        res = calc_signals(df, name, code, capital=0)
         picks = res[res['选股'] == True][['date','close','换手率']].copy()
         if len(picks) == 0:
             return None
@@ -267,20 +273,17 @@ def send_dingtalk(title: str, markdown_text: str):
 def main():
     t0 = time.time()
     print("时间:", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-    print("获取主板股票列表...")
     stocks = get_stock_list()
     print(f"主板非ST股票数: {len(stocks)}")
     if stocks.empty:
         print("股票列表为空，退出")
+        send_dingtalk("失败", "### 选股\n股票列表拉取失败（接口限流），本次跳过")
         return
 
-    pairs = list(stocks[['code', 'name']].itertuples(index=False, name=None))
-
-    # 线程池抓取（akshare 是 IO 密集）
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    pairs = list(stocks[['code','name']].itertuples(index=False, name=None))
     all_signals = []
-    done = 0
-    ok = 0
+    done = 0; ok = 0
+
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
         futures = {ex.submit(process_one, p): p for p in pairs}
         for fut in as_completed(futures):
@@ -326,7 +329,7 @@ def main():
     for _, r in latest_df.iterrows():
         lines.append(f"| {r['code']} | {r['name']} | {r['close']:.2f} |")
     lines.append("")
-    lines.append("完整历史: 仓库 Actions 运行产物 `result_all.csv`")
+    lines.append("完整历史: Actions 产物 `result_all.csv`")
     send_dingtalk(f"{latest_date.strftime('%Y-%m-%d')} 选股", "\n".join(lines))
 
 if __name__ == '__main__':
