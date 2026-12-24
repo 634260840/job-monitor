@@ -1,53 +1,27 @@
 # -*- coding: utf-8 -*-
 """
 GitHub Actions 在线选股 + 钉钉推送
-- 数据源: pytdx (通达信行情服务器，多线程，快)
-- 仅沪深主板非ST
-- 钉钉读取 GitHub Secrets
+数据源: Baostock（不依赖 pytdx/东财）
+仅沪深主板非ST，只取最近 120 根K线加速
 """
-import os
-import sys
-import time
-import json
-import hmac
-import base64
-import hashlib
-import urllib.parse
-import traceback
-from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
+import os, sys, time, json, hmac, base64, hashlib, urllib.parse, traceback
+from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import requests
-from pytdx.hq import TdxHq_API
 
-# ============================================================
-# 配置
-# ============================================================
+try:
+    import baostock as bs
+except ImportError:
+    bs = None
+
 DINGTALK_WEBHOOK = os.environ.get("DINGTALK_WEBHOOK", "").strip()
 DINGTALK_SECRET  = os.environ.get("DINGTALK_SECRET", "").strip()
 DINGTALK_KEYWORD = os.environ.get("DINGTALK_KEYWORD", "选股").strip()
 SEND_IF_EMPTY    = os.environ.get("SEND_IF_EMPTY", "1") == "1"
 
-KEEP_BARS = 260
-MAX_WORKERS = 8
+KEEP_BARS = 120  # 只取120根加速（够MA60/KDJ/回踩）
 
-# 通达信行情服务器列表（公开）
-TDX_SERVERS = [
-    ('119.147.212.81', 7709),
-    ('119.147.212.82', 7709),
-    ('218.108.98.244', 7709),
-    ('218.108.47.69', 7709),
-    ('123.125.108.14', 7709),
-    ('115.238.56.198', 7709),
-    ('180.153.18.170', 7709),
-    ('180.153.18.171', 7709),
-]
-
-# ============================================================
-# 指标函数（同前，略）
-# ============================================================
 def SMA_fast(s, n, m=1): return s.ewm(alpha=m/n, adjust=False).mean()
 def MA(s, n): return s.rolling(n, min_periods=n).mean()
 def LLV(s, n): return s.rolling(n, min_periods=1).min()
@@ -74,13 +48,6 @@ def is_main_board(code: str) -> bool:
     if not code or len(code) != 6 or not code.isdigit(): return False
     return code.startswith(('600','601','603','605','000','001','002','003'))
 
-def market_of(code: str) -> int:
-    # 1=上海, 0=深圳
-    return 1 if code.startswith('6') else 0
-
-# ============================================================
-# 指标计算
-# ============================================================
 def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=50):
     C = df['close']; O = df['open']; H = df['high']; L = df['low']; V = df['volume']
     MA5, MA10 = MA(C,5), MA(C,10)
@@ -134,100 +101,60 @@ def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=
         '选股': 选股.values
     })
 
-# ============================================================
-# 通达信行情拉取（单连接内批量）
-# ============================================================
-def fetch_all_tdx():
-    """
-    用 pytdx 拉全市场主板股票日线
-    返回 list of (code, name, df)
-    """
-    # 1. 先连接服务器拿股票列表（主板）
-    api = TdxHq_API()
-    connected = False
-    for ip, port in TDX_SERVERS:
-        try:
-            if api.connect(ip, port):
-                connected = True
-                print(f"连接通达信服务器成功: {ip}:{port}")
-                break
-        except Exception:
-            continue
-    if not connected:
-        raise RuntimeError("所有通达信服务器连接失败")
+def bs_login():
+    if bs is None: raise RuntimeError("baostock 未安装")
+    lg = bs.login()
+    if lg.error_code != '0':
+        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
 
-    # 2. 拿上海、深圳股票列表（分页）
-    stock_list = []
-    for market in (0, 1):
-        start = 0
-        while True:
-            res = api.get_security_list(market, start)
-            if not res:
-                break
-            for item in res:
-                code = item['code']
-                name = item['name'].strip()
-                if is_main_board(code) and ('ST' not in name.upper()) and ('退' not in name):
-                    stock_list.append((code, name, market))
-            start += len(res)
-            if len(res) < 1000:
-                break
-    print(f"主板非ST股票数: {len(stock_list)}")
+def bs_logout():
+    try: bs.logout()
+    except: pass
 
-    api.disconnect()
+def get_stock_list_bs():
+    rs = bs.query_stock_basic()
+    rows = []
+    while (rs.error_code == '0') and rs.next():
+        rows.append(rs.get_row_data())
+    if not rows: return pd.DataFrame(columns=['bs_code','code','name'])
+    df = pd.DataFrame(rows, columns=rs.fields)
+    df = df[df['type'].astype(str) == '1']
+    df = df[df['status'].astype(str) == '1']
+    df['bs_code'] = df['code']
+    df['code'] = df['code'].str.split('.').str[-1]
+    df['name'] = df['code_name']
+    df = df[df['code'].apply(is_main_board)]
+    df['name_u'] = df['name'].astype(str).str.upper()
+    df = df[~df['name_u'].str.contains('ST', na=False)]
+    df = df[~df['name_u'].str.contains('退', na=False)]
+    return df[['bs_code','code','name']].drop_duplicates()
 
-    # 3. 多线程，每个线程独立连接，拉每只票 260 根日线
-    def worker_one(item):
-        code, name, market = item
-        api = TdxHq_API()
-        for ip, port in TDX_SERVERS:
-            try:
-                if api.connect(ip, port):
-                    bars = api.get_security_bars(9, market, code, 0, KEEP_BARS)
-                    api.disconnect()
-                    if not bars:
-                        return None
-                    df = pd.DataFrame(bars)
-                    # fields: open, close, high, low, vol, amount, year, month, day, hour, minute, datetime
-                    if 'datetime' not in df.columns:
-                        return None
-                    out = pd.DataFrame({
-                        'date': pd.to_datetime(df['datetime'], errors='coerce'),
-                        'open': pd.to_numeric(df['open'], errors='coerce'),
-                        'high': pd.to_numeric(df['high'], errors='coerce'),
-                        'low':  pd.to_numeric(df['low'], errors='coerce'),
-                        'close': pd.to_numeric(df['close'], errors='coerce'),
-                        'volume': pd.to_numeric(df['vol'], errors='coerce'),
-                    }).dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
-                    if len(out) < 60:
-                        return None
-                    return (code, name, out)
-            except Exception:
-                try: api.disconnect()
-                except: pass
-                continue
-        return None
+def fetch_daily_bs(bs_code: str):
+    end_date = datetime.now().strftime('%Y-%m-%d')
+    start_date = (datetime.now() - timedelta(days=220)).strftime('%Y-%m-%d')
+    rs = bs.query_history_k_data_plus(
+        bs_code, "date,open,high,low,close,volume",
+        start_date=start_date, end_date=end_date,
+        frequency="d", adjustflag="2"
+    )
+    if rs.error_code != '0': return None
+    rows = []
+    while rs.next(): rows.append(rs.get_row_data())
+    if not rows: return None
+    df = pd.DataFrame(rows, columns=rs.fields)
+    out = pd.DataFrame({
+        'date': pd.to_datetime(df['date'], errors='coerce'),
+        'open': pd.to_numeric(df['open'], errors='coerce'),
+        'high': pd.to_numeric(df['high'], errors='coerce'),
+        'low':  pd.to_numeric(df['low'], errors='coerce'),
+        'close': pd.to_numeric(df['close'], errors='coerce'),
+        'volume': pd.to_numeric(df['volume'], errors='coerce'),
+    }).dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
+    if len(out) < 60: return None
+    if len(out) > KEEP_BARS: out = out.iloc[-KEEP_BARS:].reset_index(drop=True)
+    return out
 
-    results = []
-    done = 0
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futs = {ex.submit(worker_one, it): it for it in stock_list}
-        for fut in as_completed(futs):
-            done += 1
-            try:
-                r = fut.result()
-                if r is not None:
-                    results.append(r)
-            except Exception:
-                pass
-            if done % 200 == 0 or done == len(stock_list):
-                print(f"拉日线进度: {done}/{len(stock_list)} 成功: {len(results)}", flush=True)
-    return results
-
-# ============================================================
-# 钉钉
-# ============================================================
-def send_dingtalk(title: str, markdown_text: str):
+def send_dingtalk(title, markdown_text):
     if not DINGTALK_WEBHOOK:
         print("[钉钉] 未配置 DINGTALK_WEBHOOK，跳过")
         return
@@ -240,79 +167,66 @@ def send_dingtalk(title: str, markdown_text: str):
                              digestmod=hashlib.sha256).digest()
         sign = urllib.parse.quote_plus(base64.b64encode(hmac_code))
         url = f"{url}&timestamp={ts}&sign={sign}"
-
-    payload = {
-        "msgtype": "markdown",
-        "markdown": {
-            "title": f"{DINGTALK_KEYWORD} {title}",
-            "text": markdown_text
-        }
-    }
+    payload = {"msgtype": "markdown",
+               "markdown": {"title": f"{DINGTALK_KEYWORD} {title}", "text": markdown_text}}
     try:
         r = requests.post(url, data=json.dumps(payload),
                           headers={'Content-Type': 'application/json'}, timeout=15)
         resp = r.json()
-        if resp.get('errcode') == 0:
-            print("[钉钉] 发送成功")
-        else:
-            print(f"[钉钉] 发送失败: {resp}")
+        if resp.get('errcode') == 0: print("[钉钉] 发送成功")
+        else: print(f"[钉钉] 发送失败: {resp}")
     except Exception as e:
         print(f"[钉钉] 异常: {e}")
 
-# ============================================================
-# 主流程
-# ============================================================
 def main():
     t0 = time.time()
     print("时间:", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-    print("Webhook 是否配置:", bool(DINGTALK_WEBHOOK),
-          "Secret 是否配置:", bool(DINGTALK_SECRET))
+    print("Webhook 是否配置:", bool(DINGTALK_WEBHOOK), "Secret 是否配置:", bool(DINGTALK_SECRET))
+    bs_login()
+    try:
+        stocks = get_stock_list_bs()
+        print(f"主板非ST股票数: {len(stocks)}")
+        if stocks.empty:
+            send_dingtalk("失败", "### 选股\nBaostock 股票列表为空")
+            return
+        all_signals = []; done = 0; ok = 0; total = len(stocks)
+        for _, row in stocks.iterrows():
+            done += 1
+            code = row['code']; name = row['name']; bs_code = row['bs_code']
+            try:
+                df = fetch_daily_bs(bs_code)
+                if df is not None:
+                    res = calc_signals(df, name, code, capital=0)
+                    picks = res[res['选股'] == True][['date','close','换手率']].copy()
+                    if len(picks):
+                        picks['code'] = code; picks['name'] = name
+                        all_signals.append(picks); ok += 1
+            except Exception:
+                pass
+            if done % 200 == 0 or done == total:
+                print(f"进度: {done}/{total} 信号票: {ok} 耗时: {time.time()-t0:.1f}s", flush=True)
+    finally:
+        bs_logout()
 
-    results = fetch_all_tdx()
-    print(f"拿到有效日线: {len(results)} 只，耗时 {time.time()-t0:.1f}s")
-
-    all_signals = []
-    ok = 0
-    for code, name, df in results:
-        try:
-            res = calc_signals(df, name, code, capital=0)
-            picks = res[res['选股'] == True][['date','close','换手率']].copy()
-            if len(picks):
-                picks['code'] = code
-                picks['name'] = name
-                all_signals.append(picks)
-                ok += 1
-        except Exception:
-            continue
-
-    print(f"计算完成，耗时 {time.time()-t0:.1f}s，信号票 {ok}")
-
+    print(f"扫描完成，耗时 {time.time()-t0:.1f}s，信号票 {ok}")
     if not all_signals:
-        print("无信号")
         if SEND_IF_EMPTY:
             send_dingtalk("无信号", f"### {DINGTALK_KEYWORD}\n今日无选出标的")
         return
-
     result = pd.concat(all_signals, ignore_index=True)
     result = result[['date','code','name','close','换手率']].sort_values(['date','code'])
     result.to_csv('result_all.csv', index=False, encoding='utf-8-sig')
-
     latest_date = result['date'].max()
     latest_df = result[result['date'] == latest_date].sort_values('code')
     latest_df.to_csv('result_latest.csv', index=False, encoding='utf-8-sig')
 
-    print("\n" + "="*60)
-    print(f"最新交易日 [{latest_date.strftime('%Y-%m-%d')}] 选出 (共 {len(latest_df)} 只):")
+    print(f"\n最新交易日 [{latest_date.strftime('%Y-%m-%d')}] 选出 (共 {len(latest_df)} 只):")
     for i, (_, r) in enumerate(latest_df.iterrows(), 1):
         print(f"{i:3d}. {r['code']}  {r['name']:<12s}  收盘:{r['close']:.2f}")
 
-    lines = [
-        f"### {DINGTALK_KEYWORD}信号 · {latest_date.strftime('%Y-%m-%d')}",
-        f"> 沪深主板非ST | 共 **{len(latest_df)}** 只",
-        "",
-        "| 代码 | 名称 | 收盘 |",
-        "|---|---|---|",
-    ]
+    lines = [f"### {DINGTALK_KEYWORD}信号 · {latest_date.strftime('%Y-%m-%d')}",
+             f"> 沪深主板非ST | 共 **{len(latest_df)}** 只", "",
+             "| 代码 | 名称 | 收盘 |", "|---|---|---|"]
     for _, r in latest_df.iterrows():
         lines.append(f"| {r['code']} | {r['name']} | {r['close']:.2f} |")
     lines.append("")
