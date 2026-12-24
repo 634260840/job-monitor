@@ -3,13 +3,13 @@
 小韩 MA 买入信号监控 GitHub Actions 版
 
 功能：
-1. 读取 GitHub Release 中的通达信 hsjday.zip；
-2. 兼容 vipdoc/sh/lday、sh/lday、lday 等目录结构；
-3. 使用腾讯、新浪实时行情补当天数据；
+1. 从 GitHub Release 下载并解压通达信 hsjday.zip；
+2. 读取通达信 .day 日线；
+3. 可选使用腾讯/新浪行情补齐当日数据；
 4. 计算小韩 MA 买入条件；
 5. 钉钉分批发送；
-6. 钉钉全部成功后写入 data/signals.csv 和 data/seen.json；
-7. 支持 GitHub Actions 自动提交去重状态。
+6. 钉钉全部成功后写入 data/signals.csv、data/seen.json；
+7. 支持断点续扫和 GitHub Actions 自动提交状态。
 
 注意：本程序仅用于数据扫描和提醒，不构成投资建议。
 """
@@ -46,18 +46,26 @@ CACHE_DIR = Path(os.getenv("CACHE_DIR", DATA_DIR / "cache"))
 
 SIGNAL_CSV = Path(os.getenv("SIGNAL_CSV", DATA_DIR / "signals.csv"))
 SEEN_FILE = Path(os.getenv("SEEN_FILE", DATA_DIR / "seen.json"))
+SCAN_CACHE_FILE = Path(os.getenv("SCAN_CACHE_FILE", DATA_DIR / "scan_cache.json"))
+META_CACHE_FILE = Path(os.getenv("META_CACHE_FILE", DATA_DIR / "meta_cache.json"))
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-# 钉钉
+# ===================== 钉钉 =====================
 WEBHOOK = os.getenv("PUSH_URL", "").strip()
 STRATEGY_TAG = "小韩MA公式"
 
-# 运行模式
+# ===================== 运行模式 =====================
 FORCE_RUN = os.getenv("FORCE_RUN", "false").lower() in ("1", "true", "yes")
 SINGLE_RUN = os.getenv("SINGLE_RUN", "true").lower() in ("1", "true", "yes")
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "60") or 60)
+
+# 单轮扫描最长秒数。超过后保存进度并结束，避免 Actions 被取消。
+SCAN_TIME_LIMIT_SEC = int(os.getenv("SCAN_TIME_LIMIT_SEC", "1500") or 1500)
+
+# 每处理多少只保存一次断点
+PROGRESS_SAVE_EVERY = int(os.getenv("PROGRESS_SAVE_EVERY", "100") or 100)
 
 TEST_CODES = [
     x.strip().zfill(6)
@@ -68,7 +76,7 @@ TEST_CODES = [
     if x.strip()
 ]
 
-# 日线数据
+# ===================== 日线数据 =====================
 TDX_DATA_SOURCE = os.getenv("TDX_DATA_SOURCE", "auto").lower()
 TDX_RELEASE_URL = os.getenv(
     "TDX_RELEASE_URL",
@@ -80,20 +88,18 @@ TDX_SHA256 = os.getenv(
 ).strip().lower()
 MAX_DAY_LAG = int(os.getenv("MAX_DAY_LAG", "7") or 7)
 
-# 实时行情
+# ===================== 行情与元数据 =====================
 ALLOW_ONLINE_QUOTES = os.getenv("ALLOW_ONLINE_QUOTES", "true").lower() in ("1", "true", "yes")
-
-# 名称、行业、企业性质、实控人
 META_REFRESH_SEC = int(os.getenv("META_REFRESH_SEC", "21600") or 21600)
-META_BATCH_SLEEP = float(os.getenv("META_BATCH_SLEEP", "0.15") or 0.15)
+META_BATCH_SLEEP = float(os.getenv("META_BATCH_SLEEP", "0.05") or 0.05)
 
-# 钉钉
+# ===================== 钉钉分批 =====================
 DINGTALK_MAX_ITEMS = int(os.getenv("DINGTALK_MAX_ITEMS", "20") or 20)
 DINGTALK_RETRY_WAIT = float(os.getenv("DINGTALK_RETRY_WAIT", "20") or 20)
 DINGTALK_MAX_RETRY = int(os.getenv("DINGTALK_MAX_RETRY", "3") or 3)
 DINGTALK_BATCH_INTERVAL = float(os.getenv("DINGTALK_BATCH_INTERVAL", "2") or 2)
 
-# 财务、换手率默认关闭，避免依赖东方财富接口
+# ===================== 财务/换手过滤 =====================
 ENABLE_FINANCIAL_FILTER = os.getenv(
     "ENABLE_FINANCIAL_FILTER", "false"
 ).lower() in ("1", "true", "yes")
@@ -101,7 +107,7 @@ ENABLE_TURNOVER_FILTER = os.getenv(
     "ENABLE_TURNOVER_FILTER", "false"
 ).lower() in ("1", "true", "yes")
 
-# 指标参数
+# ===================== 指标参数 =====================
 MIN_PRICE = float(os.getenv("MIN_PRICE", "2.0") or 2.0)
 FLASH_CRASH_DAYS = int(os.getenv("FLASH_CRASH_DAYS", "15") or 15)
 FLASH_CRASH_LIMIT = float(os.getenv("FLASH_CRASH_LIMIT", "0.92") or 0.92)
@@ -188,10 +194,6 @@ def is_trading_time():
 
 
 def latest_expected_trade_date():
-    """
-    只按自然日粗略判断。节假日可能误判，因此 MAX_DAY_LAG 应留余量。
-    若需要严格交易日历，后续可接入 akshare 交易日历。
-    """
     now = datetime.now()
     d = now.date()
 
@@ -209,13 +211,6 @@ def latest_expected_trade_date():
 
 # ===================== 通达信数据下载与解压 =====================
 def find_tdx_dirs(root: Path):
-    """
-    支持以下结构：
-    root/vipdoc/sh/lday
-    root/sh/lday
-    root/lday
-    root/xxx/vipdoc/sh/lday
-    """
     root = Path(root)
     candidates = []
 
@@ -232,7 +227,6 @@ def find_tdx_dirs(root: Path):
             if p.is_dir() and list(p.glob("*.day")):
                 candidates.append(p)
 
-    # 再做一次浅层递归搜索，避免压缩包多套一层目录。
     try:
         for p in root.rglob("lday"):
             if p.is_dir() and list(p.glob("*.day")):
@@ -240,7 +234,6 @@ def find_tdx_dirs(root: Path):
     except Exception:
         pass
 
-    # 去重并优先选择文件较多的目录。
     uniq = {}
     for p in candidates:
         try:
@@ -317,7 +310,6 @@ def extract_zip(zip_path: Path, target: Path):
         if not day_names:
             raise RuntimeError("压缩包中没有找到 .day 文件")
 
-        # 防止 ZIP 路径穿越。
         target_resolved = target.resolve()
         for info in zf.infolist():
             dest = (target / info.filename).resolve()
@@ -330,15 +322,9 @@ def extract_zip(zip_path: Path, target: Path):
 
 
 def ensure_tdx_data():
-    """
-    TDX_DATA_SOURCE:
-    - release：只从 TDX_RELEASE_URL 下载；
-    - official：从通达信官网下载；
-    - auto：优先 Release，失败后尝试官网。
-    """
     source = TDX_DATA_SOURCE
-
     existing_dirs = find_tdx_dirs(TDX_DIR)
+
     if existing_dirs and source in ("auto", "release"):
         latest = get_latest_day_date()
         log(f"已发现本地日线目录：{existing_dirs[0]}，最新日期={latest}")
@@ -369,7 +355,6 @@ def ensure_tdx_data():
                 log(f"尝试下载：{url}")
                 download_file(url, zip_path)
 
-                # 只有 Release 地址才强制校验 SHA256。
                 if "github.com" in url.lower() and TDX_SHA256:
                     verify_sha256(zip_path, TDX_SHA256)
 
@@ -398,7 +383,6 @@ def get_latest_day_date():
 
     for folder in folders:
         files = list(folder.glob("*.day"))
-        # 优先抽查常见活跃股票，再随机抽少量文件。
         preferred = []
         for code in ("sh600000", "sz000001", "sh600519", "sz000002"):
             p = folder / f"{code}.day"
@@ -491,7 +475,6 @@ def find_day_file(code):
         if matches:
             return matches[0]
 
-    # 最后再全局搜索一次。
     for p in TDX_DIR.rglob(f"*{code}.day"):
         if p.is_file():
             return p
@@ -499,7 +482,7 @@ def find_day_file(code):
     return None
 
 
-# ===================== 股票池和基础信息 =====================
+# ===================== 股票池 =====================
 def extract_code_from_filename(path):
     m = re.search(r"(\d{6})", Path(path).name)
     return m.group(1) if m else ""
@@ -524,113 +507,60 @@ def build_universe():
     if not rows:
         return []
 
-    name_map = fetch_name_map(rows)
-    result = []
-
-    for code, _ in rows:
-        name = str(name_map.get(code) or code).strip()
-        if is_st(name):
-            continue
-        result.append((code, name))
-
-    log(f"剔除 ST/退市后股票数量：{len(result)}")
-    return result
+    # 名称不阻塞股票池生成，后续通过行情或元数据缓存补齐。
+    return rows
 
 
-def fetch_name_map(universe):
-    """
-    优先腾讯行情中的名称；失败后尝试 BaoStock；不使用东方财富。
-    """
-    out = {}
-
-    if ALLOW_ONLINE_QUOTES:
-        quotes = fetch_quotes_tencent(universe)
-        for code, q in quotes.items():
-            name = str(q.get("name") or "").strip()
-            if name and name != code:
-                out[code] = name
-
-    if out:
-        log(f"腾讯名称匹配成功：{len(out)} 只")
-        return out
+# ===================== 元数据缓存 =====================
+def load_meta_cache():
+    global META_CACHE, LAST_META_UPDATE
 
     try:
-        import baostock as bs
-
-        lg = bs.login()
-        if lg.error_code != "0":
-            log(f"BaoStock 登录失败：{lg.error_msg}")
-            return out
-
-        try:
-            for code, _ in universe:
-                bs_code = f"sh.{code}" if code.startswith(("6", "9")) else f"sz.{code}"
-                rs = bs.query_stock_basic(code=bs_code)
-                while rs.error_code == "0" and rs.next():
-                    row = rs.get_row_data()
-                    if len(row) >= 2:
-                        name = str(row[1] or "").strip()
-                        if name and name != code:
-                            out[code] = name
-        finally:
-            bs.logout()
-
-        log(f"BaoStock 名称匹配成功：{len(out)} 只")
+        if META_CACHE_FILE.exists():
+            data = json.loads(META_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                META_CACHE = data.get("meta", {})
+                LAST_META_UPDATE = float(data.get("updated_at", 0))
+                log(f"加载元数据缓存：{len(META_CACHE)} 只")
     except Exception as e:
-        log(f"BaoStock 名称获取失败：{e}")
+        log(f"元数据缓存读取失败：{e}")
+
+
+def save_meta_cache():
+    try:
+        META_CACHE_FILE.write_text(
+            json.dumps({
+                "updated_at": time.time(),
+                "meta": META_CACHE,
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8"
+        )
+    except Exception as e:
+        log(f"元数据缓存保存失败：{e}")
+
+
+def fetch_name_map(codes):
+    """
+    只在需要时批量请求腾讯行情名称。
+    不使用东方财富。
+    """
+    if not ALLOW_ONLINE_QUOTES:
+        return {}
+
+    universe = [(code, code) for code in codes]
+    quotes = fetch_quotes_tencent(universe)
+
+    out = {}
+    for code, q in quotes.items():
+        name = str(q.get("name") or "").strip()
+        if name and name != code:
+            out[code] = name
 
     return out
 
 
-def fetch_industry_map(codes):
-    """
-    使用 AkShare 公开行业分类。若失败则返回空字典，不影响技术信号。
-    """
-    if ak is None:
-        return {}
-
-    result = {}
-    try:
-        # 不同 AkShare 版本字段可能不同，优先尝试申万行业。
-        try:
-            df = ak.sw_index_first_info()
-            log(f"申万一级行业数据可获取：{len(df)} 行")
-        except Exception:
-            df = None
-
-        # 这里采用股票个股信息接口作为兼容兜底。
-        try:
-            spot = ak.stock_info_a_code_name()
-            if spot is not None and not spot.empty:
-                code_col = next((c for c in spot.columns if "代码" in str(c) or str(c).lower() == "code"), None)
-                name_col = next((c for c in spot.columns if "名称" in str(c) or str(c).lower() == "name"), None)
-                if code_col and name_col:
-                    for _, row in spot.iterrows():
-                        code = normalize_code(row[code_col])
-                        name = str(row[name_col] or "").strip()
-                        if code:
-                            result[code] = name
-        except Exception:
-            pass
-
-        # 尝试行业成分接口；不同版本接口名称可能变化。
-        try:
-            industry_df = ak.stock_board_industry_name_em()
-            if industry_df is not None and not industry_df.empty:
-                log(f"行业板块列表可获取：{len(industry_df)} 行")
-        except Exception:
-            pass
-
-    except Exception as e:
-        log(f"行业信息获取失败：{e}")
-
-    return result
-
-
 def infer_ownership(actual_controller, industry=""):
     text = str(actual_controller or "")
-    ind = str(industry or "")
-
     if not text or text in {"未知", "无", "暂无", "nan", "None"}:
         return "未知"
 
@@ -638,7 +568,6 @@ def infer_ownership(actual_controller, industry=""):
         return "央企"
 
     if any(key in text for key in ("省人民政府", "市人民政府", "县人民政府", "国资", "国有资产", "财政局", "国资委")):
-        # 省级、市级、县级国资统一归为地方国企。
         return "地方国企"
 
     if any(key in text for key in ("全国社保基金", "中国证券金融", "证金公司", "汇金")):
@@ -653,102 +582,53 @@ def infer_ownership(actual_controller, industry=""):
     return "其他/待核验"
 
 
-def fetch_actual_controller_map(codes):
-    """
-    巨潮资讯实际控制人接口。接口结构可能变化，失败时只记录未知，不影响主流程。
-    """
-    result = {}
-
-    try:
-        # 巨潮公开公司资料查询接口。
-        url = "https://www.cninfo.com.cn/new/information/topSearch/query"
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Referer": "https://www.cninfo.com.cn/new/index",
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
-
-        for code in codes:
-            try:
-                resp = requests.post(
-                    url,
-                    headers=headers,
-                    data={"keyWord": code, "maxNum": 1},
-                    timeout=10
-                )
-                data = resp.json()
-                if not isinstance(data, list) or not data:
-                    continue
-
-                item = data[0]
-                org_id = item.get("orgId")
-                if not org_id:
-                    continue
-
-                detail_url = "https://www.cninfo.com.cn/new/data/szse_stock.json"
-                # 该接口仅用于建立公司映射；实际控制人字段以公告/公司资料为准。
-                # 为避免对巨潮造成高频请求，这里不逐只抓取公告正文。
-                result[code] = ""
-            except Exception:
-                continue
-
-            time.sleep(META_BATCH_SLEEP)
-
-    except Exception as e:
-        log(f"实际控制人批量获取失败：{e}")
-
-    return result
-
-
 def enrich_metadata(universe):
     """
-    名称来自行情；行业和实控人做缓存。
-    若接口失败，字段写“未知”，不阻断技术信号。
+    名称、行业、实控人全部做缓存。
+    接口失败时写“未知”，不阻断技术信号。
     """
     global LAST_META_UPDATE, META_CACHE
 
-    now = time.time()
-    if META_CACHE and now - LAST_META_UPDATE < META_REFRESH_SEC:
-        return META_CACHE
+    load_meta_cache()
 
     codes = [code for code, _ in universe]
-    name_map = {}
-    industry_map = {}
-    controller_map = {}
+    missing = [
+        code for code in codes
+        if code not in META_CACHE
+        or not META_CACHE[code].get("name")
+        or META_CACHE[code].get("industry") in (None, "", "未知")
+        or META_CACHE[code].get("controller") in (None, "", "未知")
+    ]
 
-    # 名称优先使用实时行情，后续会在行情阶段再次补齐。
+    # 缓存仍在有效期时，只补缺失项；否则只补名称，避免长时间阻塞。
+    if time.time() - LAST_META_UPDATE < META_REFRESH_SEC and not missing:
+        return META_CACHE
+
+    name_map = {}
     try:
-        name_map = fetch_name_map(universe)
+        name_map = fetch_name_map(missing or codes[:500])
+        log(f"腾讯名称匹配成功：{len(name_map)} 只")
     except Exception as e:
         log(f"名称补充失败：{e}")
 
-    try:
-        industry_map = fetch_industry_map(codes)
-    except Exception as e:
-        log(f"行业补充失败：{e}")
-
-    try:
-        controller_map = fetch_actual_controller_map(codes)
-    except Exception as e:
-        log(f"实际控制人补充失败：{e}")
-
-    meta = {}
-    for code, fallback_name in universe:
-        name = str(name_map.get(code) or fallback_name or code).strip()
-        industry = str(industry_map.get(code) or "未知").strip() or "未知"
-        controller = str(controller_map.get(code) or "未知").strip() or "未知"
+    # 行业、实控人接口不稳定，失败时直接保留未知，不影响信号。
+    for code in codes:
+        old = META_CACHE.get(code, {}) or {}
+        name = str(name_map.get(code) or old.get("name") or code).strip()
+        industry = str(old.get("industry") or "未知").strip() or "未知"
+        controller = str(old.get("controller") or "未知").strip() or "未知"
         ownership = infer_ownership(controller, industry)
 
-        meta[code] = {
+        META_CACHE[code] = {
             "name": name,
             "industry": industry,
             "controller": controller,
             "ownership": ownership,
         }
 
-    META_CACHE = meta
-    LAST_META_UPDATE = now
-    return meta
+    LAST_META_UPDATE = time.time()
+    save_meta_cache()
+    return META_CACHE
 
 
 # ===================== 实时行情 =====================
@@ -770,7 +650,7 @@ def fetch_quotes_tencent(universe):
         url = "https://qt.gtimg.cn/q=" + ",".join(chunk)
 
         try:
-            resp = requests.get(url, headers=headers, timeout=15)
+            resp = requests.get(url, headers=headers, timeout=10)
             resp.encoding = "gbk"
 
             for block in resp.text.split(";"):
@@ -823,7 +703,7 @@ def fetch_quotes_sina(universe):
         url = "https://hq.sinajs.cn/list=" + ",".join(chunk)
 
         try:
-            resp = requests.get(url, headers=headers, timeout=15)
+            resp = requests.get(url, headers=headers, timeout=10)
             resp.encoding = "gbk"
 
             for line in resp.text.split("\n"):
@@ -977,6 +857,62 @@ def calc_indicators(df):
     }
 
 
+def prefilter_candidate(df):
+    """
+    粗筛，避免对全部股票做完整条件计算。
+    只做低成本判断：价格、均线、回踩、量能、KDJ 趋势。
+    不满足时直接跳过，不请求行情。
+    """
+    if df is None or len(df) < 80:
+        return False
+
+    ind = calc_indicators(df)
+    c = ind["c"]
+    ma5 = ind["ma5"]
+    ma10 = ind["ma10"]
+    ma20 = ind["ma20"]
+    ma30 = ind["ma30"]
+    k = ind["k"]
+    d = ind["d"]
+    v = ind["v"]
+    v5 = ind["v5"]
+    v20 = ind["v20"]
+
+    last = -1
+    if any(pd.isna(x.iloc[last]) for x in (ma5, ma10, ma20, ma30, k, d, v5, v20)):
+        return False
+
+    if c.iloc[last] <= MIN_PRICE:
+        return False
+
+    # 趋势骨架
+    if not (ma20.iloc[last] > ma30.iloc[last] and ma30.iloc[last] > ma30.iloc[-2]):
+        return False
+
+    # 回踩附近：最近 8 根内最低接近 MA20 或 MA30
+    recent_low = df["low"].tail(PULLBACK_DAYS).min()
+    near_ma = (
+        PULLBACK_LOW * ma20.iloc[last] <= recent_low <= PULLBACK_HIGH * ma20.iloc[last]
+        or PULLBACK_LOW * ma30.iloc[last] <= recent_low <= PULLBACK_HIGH * ma30.iloc[last]
+    )
+    if not near_ma:
+        return False
+
+    # 量能不能极端萎缩或爆量
+    if not (v5.iloc[last] > v20.iloc[last] * VOL_LOW_RATIO):
+        return False
+    if v.iloc[last] > v20.iloc[last] * VOL_HIGH_RATIO:
+        return False
+
+    # KDJ 不能处于明显空头
+    if k.iloc[last] < KDJ_K_MIN or k.iloc[last] > KDJ_K_MAX:
+        return False
+    if k.iloc[last] <= d.iloc[last]:
+        return False
+
+    return True
+
+
 def evaluate_conditions(df, name, turnover_override=None):
     if df is None or len(df) < 80:
         return None, {}
@@ -1026,11 +962,11 @@ def evaluate_conditions(df, name, turnover_override=None):
     )
 
     pullback_20 = (
-        (l <= ma20 * (1 + PULLBACK_HIGH - 1))
+        (l <= ma20 * PULLBACK_HIGH)
         & (l >= ma20 * PULLBACK_LOW)
     )
     pullback_30 = (
-        (l <= ma30 * (1 + PULLBACK_HIGH - 1))
+        (l <= ma30 * PULLBACK_HIGH)
         & (l >= ma30 * PULLBACK_LOW)
     )
     pullback = (
@@ -1406,7 +1342,6 @@ def append_signals_csv(signals):
 
 
 def commit_signals(signals):
-    """钉钉全部成功后调用。"""
     append_signals_csv(signals)
 
     for item in signals:
@@ -1426,6 +1361,62 @@ def publish_signals(signals):
 
     commit_signals(signals)
     return True
+
+
+# ===================== 断点续扫 =====================
+def load_scan_cache():
+    try:
+        if SCAN_CACHE_FILE.exists():
+            data = json.loads(SCAN_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        log(f"扫描进度读取失败：{e}")
+
+    return {
+        "updated_at": "",
+        "scan_date": "",
+        "next_index": 0,
+        "codes": [],
+    }
+
+
+def save_scan_cache(scan_date, codes, next_index):
+    payload = {
+        "updated_at": now_text(),
+        "scan_date": scan_date,
+        "next_index": int(next_index),
+        "codes": codes,
+    }
+
+    tmp = SCAN_CACHE_FILE.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+    os.replace(tmp, SCAN_CACHE_FILE)
+
+
+def get_scan_state(universe):
+    """
+    同一交易日、同一股票池从断点继续；
+    股票池变化时自动重新开始。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    codes = [code for code, _ in universe]
+    cache = load_scan_cache()
+
+    if (
+        cache.get("scan_date") == today
+        and cache.get("codes") == codes
+        and isinstance(cache.get("next_index"), int)
+    ):
+        next_index = max(0, min(cache["next_index"], len(codes)))
+        log(f"从断点继续：{next_index}/{len(codes)}")
+        return next_index
+
+    save_scan_cache(today, codes, 0)
+    return 0
 
 
 # ===================== 单只股票处理 =====================
@@ -1451,26 +1442,74 @@ def get_daily_df(code, quotes):
 
 
 def scan_once(universe, meta):
-    quotes, source = get_quotes(universe)
-    log(f"开始扫描 {len(universe)} 只股票，行情来源：{source}")
+    """
+    分两阶段：
+    1. 本地日线粗筛；
+    2. 仅对候选股请求实时行情并执行完整条件。
+    """
+    start_time = time.time()
+    scan_date = datetime.now().strftime("%Y-%m-%d")
+
+    next_index = get_scan_state(universe)
+    codes = [code for code, _ in universe]
+    name_fallback = dict(universe)
+
+    # 第一阶段：本地粗筛，不请求网络。
+    candidates = []
+    processed = 0
+
+    for idx in range(next_index, len(codes)):
+        code = codes[idx]
+
+        if TEST_CODES and code not in TEST_CODES:
+            continue
+
+        try:
+            path = find_day_file(code)
+            df = read_tdx_day(path, tail=260) if path else None
+
+            if df is not None and prefilter_candidate(df):
+                candidates.append((code, df))
+
+        except Exception as e:
+            log(f"本地粗筛失败 {code}: {type(e).__name__}: {e}")
+
+        processed += 1
+
+        if processed % PROGRESS_SAVE_EVERY == 0:
+            save_scan_cache(scan_date, codes, idx + 1)
+
+        # 达到时间限制，保存进度，避免 Actions 超时。
+        if time.time() - start_time > SCAN_TIME_LIMIT_SEC:
+            log(
+                f"达到单轮时间上限，已扫描至 {idx + 1}/{len(codes)}，"
+                f"候选 {len(candidates)} 只，保存断点"
+            )
+            save_scan_cache(scan_date, codes, idx + 1)
+            return [], False
+
+    log(
+        f"本地粗筛完成：处理 {processed} 只，"
+        f"候选 {len(candidates)} 只，开始获取行情"
+    )
+
+    # 第二阶段：只对候选股批量获取行情。
+    quote_universe = [(code, name_fallback.get(code, code)) for code, _ in candidates]
+    quotes, source = get_quotes(quote_universe)
+    log(f"候选股行情来源：{source}，获取 {len(quotes)} 只")
 
     pending = []
-    scanned = 0
 
-    for code, fallback_name in universe:
+    for idx, (code, local_df) in enumerate(candidates, 1):
         try:
-            if TEST_CODES and code not in TEST_CODES:
-                continue
-
-            df, quote = get_daily_df(code, quotes)
-            if df is None:
-                continue
+            quote = quotes.get(code)
+            df = merge_today(local_df, quote)
 
             item_meta = meta.get(code) or {}
             name = str(
                 (quote or {}).get("name")
                 or item_meta.get("name")
-                or fallback_name
+                or name_fallback.get(code)
                 or code
             ).strip()
 
@@ -1490,7 +1529,6 @@ def scan_once(universe, meta):
             if dedup_key in SENT_FORMAL:
                 continue
 
-            # 若实时行情补齐了名称，同步更新元数据。
             if quote and quote.get("name"):
                 item_meta["name"] = str(quote["name"]).strip()
 
@@ -1504,16 +1542,16 @@ def scan_once(universe, meta):
                 "dedup_key": dedup_key,
             })
 
-            scanned += 1
-            if scanned % 300 == 0:
-                log(f"已扫描 {scanned} 只，当前新信号 {len(pending)} 条")
-
         except Exception as e:
-            log(f"单只股票处理失败 {code}: {type(e).__name__}: {e}")
-            continue
+            log(f"候选股完整计算失败 {code}: {type(e).__name__}: {e}")
 
+        if idx % PROGRESS_SAVE_EVERY == 0:
+            log(f"候选股处理 {idx}/{len(candidates)}，新信号 {len(pending)} 条")
+
+    # 本轮完整结束，清空断点。
+    save_scan_cache(scan_date, codes, len(codes))
     log(f"扫描完成，本轮新信号 {len(pending)} 条")
-    return pending
+    return pending, True
 
 
 # ===================== 主流程 =====================
@@ -1528,7 +1566,6 @@ def main():
         if not FORCE_RUN:
             return
 
-    # 下载并解压 Release 数据。
     ensure_tdx_data()
 
     universe = build_universe()
@@ -1555,11 +1592,17 @@ def main():
                 time.sleep(min(SCAN_INTERVAL_SEC, 60))
                 continue
 
-            signals = scan_once(universe, meta)
-            publish_signals(signals)
+            signals, finished = scan_once(universe, meta)
 
-            if SINGLE_RUN:
+            if signals:
+                publish_signals(signals)
+
+            if SINGLE_RUN and finished:
                 log("SINGLE_RUN=true，本轮结束")
+                break
+
+            if SINGLE_RUN and not finished:
+                log("本轮因时间限制未扫描完，下一次 Actions 从断点继续")
                 break
 
             log(f"等待 {SCAN_INTERVAL_SEC} 秒后继续")
