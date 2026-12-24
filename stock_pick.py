@@ -1,10 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-GitHub Actions 在线选股 + 钉钉推送（避开东方财富限流版）
-数据源: 新浪/腾讯 (akshare)
-- 股票列表: stock_info_a_code_name / stock_zh_a_spot (新浪)
-- 日线: stock_zh_a_daily (新浪) 或 stock_zh_a_hist_tx (腾讯)
-筛选: 仅沪深主板非ST
+GitHub Actions 在线选股 + 钉钉推送
+数据源改用 Baostock（稳定、不依赖东财 push2、不易被限流）
 """
 import os
 import sys
@@ -12,17 +9,19 @@ import time
 import json
 import hmac
 import base64
-import random
 import hashlib
 import urllib.parse
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
 import requests
-import akshare as ak
-from concurrent.futures import ThreadPoolExecutor, as_completed
+
+try:
+    import baostock as bs
+except ImportError:
+    bs = None
 
 # ============================================================
 # 配置
@@ -33,10 +32,9 @@ DINGTALK_KEYWORD = os.environ.get("DINGTALK_KEYWORD", "选股").strip()
 SEND_IF_EMPTY    = os.environ.get("SEND_IF_EMPTY", "1") == "1"
 
 KEEP_BARS = 260
-MAX_WORKERS = 6   # 降低并发防限流
 
 # ============================================================
-# 指标函数（同前）
+# 指标函数
 # ============================================================
 def SMA_fast(s, n, m=1):
     return s.ewm(alpha=m/n, adjust=False).mean()
@@ -125,54 +123,60 @@ def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=
     })
 
 # ============================================================
-# 股票列表：多源兜底，避开东财 push2
+# Baostock 登录 & 拉取
 # ============================================================
-def get_stock_list():
-    # 源1: 新浪 stock_info_a_code_name（代码+名称）
+def bs_login():
+    if bs is None:
+        raise RuntimeError("baostock 未安装，请在 requirements.txt 加 baostock")
+    lg = bs.login()
+    if lg.error_code != '0':
+        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
+
+def bs_logout():
     try:
-        df = ak.stock_info_a_code_name()
-        if df is not None and not df.empty:
-            df = df.rename(columns={'code':'code','name':'name'})
-            df['code'] = df['code'].astype(str).str.zfill(6)
-            df = df[df['code'].apply(is_main_board)]
-            df['name_u'] = df['name'].astype(str).str.upper()
-            df = df[~df['name_u'].str.contains('ST', na=False)]
-            df = df[~df['name_u'].str.contains('退', na=False)]
-            if len(df) > 500:
-                print(f"[列表] 新浪源成功: {len(df)} 只主板非ST")
-                return df[['code','name']].drop_duplicates()
-    except Exception as e:
-        print(f"[列表] 新浪 stock_info_a_code_name 失败: {e}")
+        bs.logout()
+    except Exception:
+        pass
 
-    # 源2: 东财 spot（可能限流，放后面兜底）
-    try:
-        df = ak.stock_zh_a_spot_em()
-        if df is not None and not df.empty:
-            df = df.rename(columns={'代码':'code','名称':'name'})
-            df['code'] = df['code'].astype(str).str.zfill(6)
-            df = df[df['code'].apply(is_main_board)]
-            df['name_u'] = df['name'].astype(str).str.upper()
-            df = df[~df['name_u'].str.contains('ST', na=False)]
-            df = df[~df['name_u'].str.contains('退', na=False)]
-            print(f"[列表] 东财源成功: {len(df)} 只")
-            return df[['code','name']].drop_duplicates()
-    except Exception as e:
-        print(f"[列表] 东财源失败: {e}")
+def get_stock_list_bs():
+    rs = bs.query_stock_basic()
+    rows = []
+    while (rs.error_code == '0') and rs.next():
+        rows.append(rs.get_row_data())
+    if not rows:
+        return pd.DataFrame(columns=['bs_code','code','name'])
 
-    return pd.DataFrame(columns=['code','name'])
+    df = pd.DataFrame(rows, columns=rs.fields)
+    # fields: code, code_name, ipoDate, outDate, type, status
+    # type=1 股票, status=1 上市
+    df = df[df['type'].astype(str) == '1']
+    df = df[df['status'].astype(str) == '1']
+    df['bs_code'] = df['code']
+    df['code'] = df['code'].str.split('.').str[-1]
+    df['name'] = df['code_name']
+    df = df[df['code'].apply(is_main_board)]
+    df['name_u'] = df['name'].astype(str).str.upper()
+    df = df[~df['name_u'].str.contains('ST', na=False)]
+    df = df[~df['name_u'].str.contains('退', na=False)]
+    return df[['bs_code','code','name']].drop_duplicates()
 
-# ============================================================
-# 日线：优先新浪，失败转腾讯
-# ============================================================
-def fetch_daily_sina(code: str):
-    # 新浪日线需要带市场前缀 sh/sz
-    symbol = ('sh' if code.startswith('6') else 'sz') + code
-    df = ak.stock_zh_a_daily(symbol=symbol, adjust="qfq")
-    if df is None or df.empty:
+def fetch_daily_bs(bs_code: str):
+    end_date = datetime.now().strftime('%Y-%m-%d')
+    start_date = (datetime.now() - timedelta(days=500)).strftime('%Y-%m-%d')
+    rs = bs.query_history_k_data_plus(
+        bs_code,
+        "date,open,high,low,close,volume",
+        start_date=start_date, end_date=end_date,
+        frequency="d", adjustflag="2"   # 2=前复权
+    )
+    if rs.error_code != '0':
         return None
-    # 新浪返回列: date open high low close volume amount outstanding_share turnover
-    if 'date' not in df.columns:
+    rows = []
+    while rs.next():
+        rows.append(rs.get_row_data())
+    if not rows:
         return None
+    df = pd.DataFrame(rows, columns=rs.fields)
     out = pd.DataFrame({
         'date': pd.to_datetime(df['date'], errors='coerce'),
         'open': pd.to_numeric(df['open'], errors='coerce'),
@@ -181,56 +185,11 @@ def fetch_daily_sina(code: str):
         'close': pd.to_numeric(df['close'], errors='coerce'),
         'volume': pd.to_numeric(df['volume'], errors='coerce'),
     }).dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
-    return out
-
-def fetch_daily_tx(code: str):
-    symbol = ('sh' if code.startswith('6') else 'sz') + code
-    df = ak.stock_zh_a_hist_tx(symbol=symbol, adjust="qfq")
-    if df is None or df.empty:
+    if len(out) < 60:
         return None
-    # 腾讯返回: date open close high low amount
-    out = pd.DataFrame({
-        'date': pd.to_datetime(df['date'], errors='coerce'),
-        'open': pd.to_numeric(df['open'], errors='coerce'),
-        'high': pd.to_numeric(df['high'], errors='coerce'),
-        'low':  pd.to_numeric(df['low'], errors='coerce'),
-        'close': pd.to_numeric(df['close'], errors='coerce'),
-        'volume': pd.to_numeric(df.get('amount', 0), errors='coerce'),
-    }).dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
+    if len(out) > KEEP_BARS:
+        out = out.iloc[-KEEP_BARS:].reset_index(drop=True)
     return out
-
-def fetch_daily(code: str):
-    time.sleep(random.uniform(0.1, 0.3))  # 防限流
-    for fn in (fetch_daily_sina, fetch_daily_tx):
-        try:
-            out = fn(code)
-            if out is not None and len(out) >= 60:
-                if len(out) > KEEP_BARS:
-                    out = out.iloc[-KEEP_BARS:].reset_index(drop=True)
-                return out
-        except Exception:
-            time.sleep(random.uniform(0.3, 0.8))
-            continue
-    return None
-
-# ============================================================
-# 单票处理
-# ============================================================
-def process_one(code_name):
-    code, name = code_name
-    try:
-        df = fetch_daily(code)
-        if df is None:
-            return None
-        res = calc_signals(df, name, code, capital=0)
-        picks = res[res['选股'] == True][['date','close','换手率']].copy()
-        if len(picks) == 0:
-            return None
-        picks['code'] = code
-        picks['name'] = name
-        return picks
-    except Exception:
-        return None
 
 # ============================================================
 # 钉钉
@@ -273,30 +232,44 @@ def send_dingtalk(title: str, markdown_text: str):
 def main():
     t0 = time.time()
     print("时间:", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-    stocks = get_stock_list()
-    print(f"主板非ST股票数: {len(stocks)}")
-    if stocks.empty:
-        print("股票列表为空，退出")
-        send_dingtalk("失败", "### 选股\n股票列表拉取失败（接口限流），本次跳过")
-        return
+    print("Webhook 是否配置:", bool(DINGTALK_WEBHOOK), "Secret 是否配置:", bool(DINGTALK_SECRET))
 
-    pairs = list(stocks[['code','name']].itertuples(index=False, name=None))
-    all_signals = []
-    done = 0; ok = 0
+    bs_login()
+    try:
+        print("获取主板股票列表(Baostock)...")
+        stocks = get_stock_list_bs()
+        print(f"主板非ST股票数: {len(stocks)}")
+        if stocks.empty:
+            print("列表为空，退出")
+            send_dingtalk("失败", "### 选股\nBaostock 股票列表为空")
+            return
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futures = {ex.submit(process_one, p): p for p in pairs}
-        for fut in as_completed(futures):
+        all_signals = []
+        done = 0; ok = 0
+        total = len(stocks)
+
+        for _, row in stocks.iterrows():
             done += 1
+            code = row['code']
+            name = row['name']
+            bs_code = row['bs_code']
             try:
-                picks = fut.result()
-                if picks is not None and len(picks):
-                    all_signals.append(picks)
-                    ok += 1
+                df = fetch_daily_bs(bs_code)
+                if df is not None:
+                    res = calc_signals(df, name, code, capital=0)
+                    picks = res[res['选股'] == True][['date','close','换手率']].copy()
+                    if len(picks):
+                        picks['code'] = code
+                        picks['name'] = name
+                        all_signals.append(picks)
+                        ok += 1
             except Exception:
                 pass
-            if done % 200 == 0 or done == len(pairs):
-                print(f"进度: {done}/{len(pairs)} 信号票: {ok} 耗时: {time.time()-t0:.1f}s", flush=True)
+
+            if done % 200 == 0 or done == total:
+                print(f"进度: {done}/{total} 信号票: {ok} 耗时: {time.time()-t0:.1f}s", flush=True)
+    finally:
+        bs_logout()
 
     print(f"扫描完成，耗时 {time.time()-t0:.1f}s，信号票 {ok}")
 
