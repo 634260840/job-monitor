@@ -52,7 +52,7 @@ jobs:
           pip install requests pandas numpy
 
       - name: Run monitor
-        run: python monitor.py
+        run: python monitor3.py
 
       - name: Commit signals and state
         if: success()
