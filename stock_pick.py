@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-GitHub Actions 高速选股 + 钉钉推送 + data/增量CSV
+GitHub Actions A股交易时间每5分钟选股 + 钉钉推送 + data/增量CSV
+- 仅沪深主板非ST
+- 交易时间判断: 周一至周五 09:30-11:30, 13:00-15:00 (北京时间)
 - 腾讯批量快照粗筛 + 20线程并发拉腾讯日线
-- 结果增量写入 data/stock_pick_signals.csv（按 date+code 去重）
-- 最新一日写 data/stock_pick_latest.csv
-- 钉钉 Markdown 推送
+- 盘中用实时快照更新当天K线
+- 增量写入 data/stock_pick_signals.csv 和 data/stock_pick_latest.csv
 """
 import os
 import sys
@@ -15,7 +16,8 @@ import base64
 import hashlib
 import urllib.parse
 import traceback
-from datetime import datetime
+from datetime import datetime, time as dtime
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
@@ -33,6 +35,8 @@ DINGTALK_WEBHOOK = os.environ.get("DINGTALK_WEBHOOK", "").strip() or DEFAULT_DIN
 DINGTALK_SECRET  = os.environ.get("DINGTALK_SECRET", "").strip()  or DEFAULT_DINGTALK_SECRET
 DINGTALK_KEYWORD = os.environ.get("DINGTALK_KEYWORD", "").strip() or DEFAULT_DINGTALK_KEYWORD
 SEND_IF_EMPTY    = os.environ.get("SEND_IF_EMPTY", "1") == "1"
+FORCE_RUN        = os.environ.get("FORCE_RUN", "0") == "1"
+GITHUB_EVENT     = os.environ.get("GITHUB_EVENT_NAME", "")
 
 KEEP_BARS = 260
 MAX_WORKERS = 20
@@ -43,6 +47,20 @@ HEADERS = {
                   "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     "Referer": "https://gu.qq.com/"
 }
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
+
+# ============================================================
+# 交易时间判断
+# ============================================================
+def is_a_share_trading_time(now_cn: datetime) -> bool:
+    """周一至周五，09:30-11:30 或 13:00-15:00"""
+    if now_cn.weekday() >= 5:  # 5=Sat, 6=Sun
+        return False
+    t = now_cn.time()
+    morning = dtime(9, 30) <= t <= dtime(11, 30)
+    afternoon = dtime(13, 0) <= t <= dtime(15, 0)
+    return morning or afternoon
 
 # ============================================================
 # 指标函数
@@ -163,14 +181,19 @@ def fetch_snapshot_batch(codes_batch):
             name = parts[1].strip()
             price = float(parts[3]) if parts[3] else 0.0
             pre_close = float(parts[4]) if parts[4] else 0.0
-            pct = float(parts[32]) if len(parts) > 32 and parts[32] else 0.0
+            open_p = float(parts[5]) if parts[5] else 0.0
             vol_hand = float(parts[6]) if parts[6] else 0.0
-            float_mv = float(parts[44]) if len(parts) > 44 and parts[44] else 0.0
+            pct = float(parts[32]) if len(parts) > 32 and parts[32] else 0.0
+            high_p = float(parts[33]) if len(parts) > 33 and parts[33] else 0.0
+            low_p = float(parts[34]) if len(parts) > 34 and parts[34] else 0.0
             turn = float(parts[38]) if len(parts) > 38 and parts[38] else 0.0
+            float_mv = float(parts[44]) if len(parts) > 44 and parts[44] else 0.0
             out[code] = {
                 'code': code, 'name': name, 'price': price,
-                'pre_close': pre_close, 'pct': pct,
-                'vol_hand': vol_hand, 'float_mv': float_mv, 'turn': turn
+                'pre_close': pre_close, 'open': open_p,
+                'high': high_p, 'low': low_p,
+                'pct': pct, 'vol_hand': vol_hand,
+                'float_mv': float_mv, 'turn': turn
             }
     except Exception:
         pass
@@ -238,7 +261,7 @@ def rough_filter(snap_item):
     return True
 
 # ============================================================
-# 单票处理
+# 单票处理（注入当天实时K线）
 # ============================================================
 def process_one(snap_item):
     code = snap_item['code']
@@ -246,13 +269,42 @@ def process_one(snap_item):
     try:
         df = fetch_daily_tx(code)
         if df is None: return None
-        df['volume'] = df['volume'] * 100.0
-        res = calc_signals(df, name, code, capital=0)
+
+        # 用实时快照更新/追加今天K线（盘中每5分钟刷新）
+        if snap_item['price'] > 0:
+            today = pd.Timestamp(datetime.now(CN_TZ).date())
+            realtime_row = {
+                'date': today,
+                'open': snap_item['open'] if snap_item['open'] > 0 else snap_item['price'],
+                'high': snap_item['high'] if snap_item['high'] > 0 else snap_item['price'],
+                'low':  snap_item['low']  if snap_item['low']  > 0 else snap_item['price'],
+                'close': snap_item['price'],
+                'volume': snap_item['vol_hand'],
+            }
+            if len(df) > 0 and df['date'].iloc[-1].date() == today.date():
+                df.iloc[-1] = realtime_row
+            else:
+                df = pd.concat([df, pd.DataFrame([realtime_row])], ignore_index=True)
+
+        df['date'] = pd.to_datetime(df['date'], errors='coerce')
+        df = df.dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
+        if len(df) > KEEP_BARS:
+            df = df.iloc[-KEEP_BARS:].reset_index(drop=True)
+
+        # 用快照流通市值估算流通股本(股)，计算真实换手率
+        capital = 0
+        if snap_item['float_mv'] > 0 and snap_item['price'] > 0:
+            capital = snap_item['float_mv'] * 1e8 / snap_item['price']
+
+        res = calc_signals(df, name, code, capital=capital)
         picks = res[res['选股'] == True][['date','close','换手率']].copy()
         if len(picks) == 0: return None
         picks['code'] = code
         picks['name'] = name
-        picks['换手率'] = snap_item['turn']
+        # 当天信号的换手率优先用实时快照的
+        today = pd.Timestamp(datetime.now(CN_TZ).date())
+        mask_today = picks['date'].dt.normalize() == today
+        picks.loc[mask_today, '换手率'] = snap_item['turn']
         return picks
     except Exception:
         return None
@@ -286,18 +338,23 @@ def save_incremental(result_df, data_dir='data'):
         if c not in new.columns: new[c] = np.nan
     new = new[cols]
 
+    # 本次涉及到的日期，先删旧记录再写入，保证盘中5分钟刷新能更新当天状态
+    new_dates = set(new['date'].dropna().unique().tolist())
+    if new_dates:
+        old = old[~old['date'].isin(new_dates)]
+
     merged = pd.concat([old, new], ignore_index=True)
     merged['date_code'] = merged['date'].astype(str) + '_' + merged['code'].astype(str)
     merged = merged.drop_duplicates(subset=['date_code'], keep='last')
     merged = merged.drop(columns=['date_code'])
-    merged = merged.sort_values(['date','code']).reset_index(drop=True)
+    merged = merged[cols].sort_values(['date','code']).reset_index(drop=True)
     merged.to_csv(signals_path, index=False, encoding='utf-8-sig')
 
-    latest_date = new['date'].max()
-    latest_df = merged[merged['date'] == latest_date].sort_values('code')
+    latest_date = new['date'].max() if len(new) else (merged['date'].max() if len(merged) else '')
+    latest_df = merged[merged['date'] == latest_date].sort_values('code') if latest_date else pd.DataFrame(columns=cols)
     latest_df.to_csv(latest_path, index=False, encoding='utf-8-sig')
 
-    print(f"增量写入: {signals_path} 总{len(merged)}行, {latest_path} 最新{len(latest_df)}行")
+    print(f"增量写入: {signals_path} 总{len(merged)}行, {latest_path} 最新{len(latest_df)}行, 日期={latest_date}")
     return merged, latest_df, latest_date
 
 # ============================================================
@@ -331,8 +388,20 @@ def send_dingtalk(title, markdown_text):
 # 主流程
 # ============================================================
 def main():
+    now_cn = datetime.now(CN_TZ)
+    now_str = now_cn.strftime('%Y-%m-%d %H:%M:%S %Z')
+    print("北京时间:", now_str)
+    print("触发方式:", GITHUB_EVENT or "local")
+
+    manual_run = (GITHUB_EVENT == "workflow_dispatch")
+    if not (is_a_share_trading_time(now_cn) or FORCE_RUN or manual_run):
+        print("当前非A股交易时间（周一至周五 09:30-11:30 / 13:00-15:00），跳过本次运行")
+        return
+
+    if manual_run and not is_a_share_trading_time(now_cn):
+        print("[手动触发] 当前非交易时间，但仍强制执行以便测试")
+
     t0 = time.time()
-    print("时间:", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     print("Webhook:", "已配置" if DINGTALK_WEBHOOK else "未配置",
           "Secret:", "已配置" if DINGTALK_SECRET else "未配置")
 
@@ -348,8 +417,9 @@ def main():
     print(f"粗筛后候选: {len(candidates)}，耗时 {time.time()-t0:.1f}s")
 
     if not candidates:
+        print("粗筛后无候选")
         if SEND_IF_EMPTY:
-            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD}\n今日无选出标的")
+            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD} {now_cn.strftime('%H:%M')}\n今日无选出标的")
         return
 
     all_signals = []
@@ -370,8 +440,9 @@ def main():
     print(f"计算完成，耗时 {time.time()-t0:.1f}s，信号票 {ok}")
 
     if not all_signals:
+        print("无信号")
         if SEND_IF_EMPTY:
-            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD}\n今日无选出标的")
+            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD} {now_cn.strftime('%H:%M')}\n今日无选出标的")
         return
 
     result = pd.concat(all_signals, ignore_index=True)
@@ -380,10 +451,10 @@ def main():
     # 根目录全量（供 artifact）
     result.to_csv('result_all.csv', index=False, encoding='utf-8-sig')
 
-    # data/ 增量
+    # data/ 增量保存
     merged, latest_df, latest_date = save_incremental(result, data_dir='data')
 
-    # 根目录最新（兼容）
+    # 根目录最新
     latest_df.to_csv('result_latest.csv', index=False, encoding='utf-8-sig')
 
     print(f"\n最新交易日 [{latest_date}] 选出 (共 {len(latest_df)} 只):")
@@ -391,10 +462,10 @@ def main():
         print(f"{i:3d}. {r['code']}  {r['name']:<12s}  收盘:{float(r['close']):.2f}")
 
     lines = [
-        f"### {DINGTALK_KEYWORD}信号 · {latest_date}",
+        f"### {DINGTALK_KEYWORD}信号 · {latest_date} {now_cn.strftime('%H:%M')}",
         f"> 沪深主板非ST | 共 **{len(latest_df)}** 只",
         "",
-        "| 代码 | 名称 | 收盘 | 换手率 |",
+        "| 代码 | 名称 | 现价/收盘 | 换手率 |",
         "|---|---|---|---|",
     ]
     for _, r in latest_df.iterrows():
@@ -403,7 +474,7 @@ def main():
         lines.append(f"| {r['code']} | {r['name']} | {float(r['close']):.2f} | {th_s} |")
     lines.append("")
     lines.append("完整历史: 仓库 `data/stock_pick_signals.csv`")
-    send_dingtalk(f"{latest_date} 选股", "\n".join(lines))
+    send_dingtalk(f"{latest_date} {now_cn.strftime('%H:%M')} 选股", "\n".join(lines))
 
 if __name__ == '__main__':
     try:
