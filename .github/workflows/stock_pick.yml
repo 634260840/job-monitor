@@ -1,0 +1,44 @@
+name: 每日主板选股推送钉钉
+
+on:
+  schedule:
+    # GitHub Actions 用 UTC 时间
+    # 北京时间 15:30 = UTC 07:30（周一至周五）
+    - cron: '30 7 * * 1-5'
+  workflow_dispatch:   # 支持手动点运行
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 运行选股并推送钉钉
+        env:
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          DINGTALK_KEYWORD: 选股
+          SEND_IF_EMPTY: "1"
+        run: python stock_pick.py
+
+      - name: 上传结果文件（可选）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-result
+          path: |
+            result_latest.csv
+            result_all.csv
