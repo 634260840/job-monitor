@@ -19,11 +19,12 @@ SIGNAL_LOG = os.path.join(os.getcwd(), "信号记录.txt")
 os.makedirs(TDX_DIR, exist_ok=True)
 os.makedirs(UPDATE_TMP, exist_ok=True)
 
-# 可通过 GitHub Variables 覆盖。
-# 推荐使用你自己的 Release：
+# GitHub Variables：
 # TDX_DATA_SOURCE=release
 # TDX_RELEASE_URL=https://github.com/634260840/job-monitor/releases/download/tdx-data/hsjday.zip
-# TDX_SHA256=cc5cc66e08ee1617aa1011288199f7b98fef8ea13cd0ab74131b84b5b89fa90c
+#
+# 每天更新的压缩包不要配置固定 TDX_SHA256。
+# 如需校验，可改为上传固定文件大小或另行使用 manifest。
 TDX_DATA_SOURCE = os.environ.get("TDX_DATA_SOURCE", "tdx").strip().lower()
 TDX_RELEASE_URL = os.environ.get(
     "TDX_RELEASE_URL",
@@ -79,8 +80,25 @@ def calculate_sha256(path):
     return h.hexdigest()
 
 
+def remove_file_safe(path):
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+            print(f"已删除损坏文件：{path}", flush=True)
+    except Exception as e:
+        print(f"删除文件失败：{type(e).__name__}: {e}", flush=True)
+
+
 def download_with_resume(url, dest):
-    """下载文件，支持断点续传和重试。"""
+    """
+    下载文件，支持断点续传和重试。
+
+    重要规则：
+    1. HTTP 416 表示本地文件范围无效，删除后重新下载。
+    2. SHA256 不匹配时，删除损坏文件，下一轮从头下载。
+    3. ZIP 无法打开时，删除损坏文件，下一轮从头下载。
+    4. 每天更新的文件不建议使用固定 SHA256。
+    """
     last_error = None
 
     for attempt in range(1, DOWNLOAD_RETRY + 1):
@@ -88,7 +106,6 @@ def download_with_resume(url, dest):
             existing_size = os.path.getsize(dest) if os.path.exists(dest) else 0
             headers = dict(HEADERS)
 
-            # 只有本地文件大小大于 0 时才尝试续传。
             if existing_size > 0:
                 headers["Range"] = f"bytes={existing_size}-"
 
@@ -105,16 +122,25 @@ def download_with_resume(url, dest):
                 headers=headers,
                 allow_redirects=True,
             ) as r:
-                # 服务器不支持续传时，重新下载。
+                if r.status_code == 416:
+                    remove_file_safe(dest)
+                    raise RuntimeError(
+                        "HTTP 416：本地文件范围超过远端文件大小，已删除并准备重新下载"
+                    )
+
+                # 服务器不支持续传，重新下载。
                 if existing_size > 0 and r.status_code == 200:
                     existing_size = 0
                     mode = "wb"
-                elif r.status_code in (200, 206):
-                    mode = "ab" if r.status_code == 206 else "wb"
+                elif r.status_code == 206:
+                    mode = "ab"
+                elif r.status_code == 200:
+                    mode = "wb"
                 else:
                     raise RuntimeError(f"HTTP {r.status_code}")
 
                 r.raise_for_status()
+
                 total = r.headers.get("Content-Length")
                 total = int(total) if total else None
 
@@ -143,21 +169,30 @@ def download_with_resume(url, dest):
                                 )
                             last_print = time.time()
 
-            # 能正常打开 ZIP，说明文件完整。
-            with zipfile.ZipFile(dest, "r") as z:
-                bad = z.testzip()
-                if bad:
-                    raise RuntimeError(f"ZIP 损坏，首个损坏文件：{bad}")
+            # 先验证 ZIP 完整性。
+            try:
+                with zipfile.ZipFile(dest, "r") as z:
+                    bad = z.testzip()
+                    if bad:
+                        raise RuntimeError(f"ZIP 损坏，首个损坏文件：{bad}")
+            except Exception as e:
+                remove_file_safe(dest)
+                raise RuntimeError(f"ZIP 完整性校验失败：{e}")
 
+            # 只有显式配置 TDX_SHA256 时才校验。
+            # 每日更新的压缩包建议清空 TDX_SHA256。
             if TDX_SHA256:
                 actual = calculate_sha256(dest)
                 if actual.lower() != TDX_SHA256:
+                    remove_file_safe(dest)
                     raise RuntimeError(
-                        "SHA256 校验失败。\n"
+                        "SHA256 校验失败，已删除损坏文件。\n"
                         f"期望：{TDX_SHA256}\n"
                         f"实际：{actual}"
                     )
                 print("SHA256 校验通过", flush=True)
+            else:
+                print("未配置固定 SHA256，跳过哈希校验；ZIP 完整性已通过", flush=True)
 
             print("下载完成", flush=True)
             return
@@ -165,6 +200,7 @@ def download_with_resume(url, dest):
         except Exception as e:
             last_error = e
             print(f"下载失败：{type(e).__name__}: {e}", flush=True)
+
             if attempt < DOWNLOAD_RETRY:
                 wait = min(30, 2 ** attempt)
                 print(f"{wait} 秒后重试", flush=True)
@@ -175,13 +211,18 @@ def download_with_resume(url, dest):
 
 def download_and_unzip():
     zip_path = os.path.join(UPDATE_TMP, "hsjday.zip")
+
+    # 每次运行前删除可能残留的损坏文件，避免错误续传。
+    # 如果你确认本地缓存有效，可注释下面两行。
+    if os.path.exists(zip_path):
+        remove_file_safe(zip_path)
+
     download_with_resume(TDX_RELEASE_URL, zip_path)
 
     print("解压...", flush=True)
     count = 0
 
     with zipfile.ZipFile(zip_path, "r") as z:
-        # 检查 ZIP 内所有文件。
         bad = z.testzip()
         if bad:
             raise RuntimeError(f"ZIP 解压前校验失败：{bad}")
@@ -205,7 +246,6 @@ def download_and_unzip():
             os.makedirs(dest_dir, exist_ok=True)
             dest_path = os.path.join(dest_dir, base)
 
-            # 先解压到临时文件，成功后再替换，避免半成品文件。
             tmp_path = dest_path + ".tmp"
             with z.open(name) as src, open(tmp_path, "wb") as dst:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
@@ -300,8 +340,6 @@ def calc_signal(df):
       买：最后一根 K 线为最终买入
       卖：最后一根 K 线为最终卖出
       None：无最终信号
-
-    使用完整历史进行持仓状态判断，避免只读取 250 根时状态丢失。
     """
     if df is None or len(df) < 80:
         return None
@@ -313,7 +351,6 @@ def calc_signal(df):
     v = df["volume"]
     prev_c = c.shift(1)
 
-    # 基础支撑阻力。
     H1 = pd.concat([prev_c, h], axis=1).max(axis=1)
     L1 = pd.concat([prev_c, l], axis=1).min(axis=1)
     P1 = H1 - L1
@@ -322,7 +359,6 @@ def calc_signal(df):
     支撑 = L1 + P1 * 0.5 / 8
     中线 = (支撑 + 阻力) / 2
 
-    # 趋势线。
     llv = l.rolling(55, min_periods=55).min()
     hhv = h.rolling(55, min_periods=55).max()
     rsv = (c - llv) / (hhv - llv).clip(lower=0.0001) * 100
@@ -332,7 +368,6 @@ def calc_signal(df):
     v11 = 3 * s5 - 2 * s3
     趋势线 = tdx_ema(v11, 3)
 
-    # 均线。
     ma5 = c.rolling(5, min_periods=5).mean()
     ma10 = c.rolling(10, min_periods=10).mean()
     ma20 = c.rolling(20, min_periods=20).mean()
@@ -349,29 +384,24 @@ def calc_signal(df):
 
     短多 = (ma5 > ma10) & (ma10 >= ma10.shift(1))
 
-    # MACD。
     diff = tdx_ema(c, 12) - tdx_ema(c, 26)
     dea = tdx_ema(diff, 9)
     macd多头 = (diff > dea) & (diff > diff.shift(1))
 
-    # 防追高。
     防追高 = (
         ((c - ma20) / ma20 * 100 < 9)
         & ((c - ma60) / ma60 * 100 < 18)
     )
 
-    # 量价。
     量价 = (
         (c > o)
         & (c / c.shift(1) > 1.01)
         & (v > v.rolling(5, min_periods=5).mean() * 0.8)
     )
 
-    # 动能。
     波浪峰 = (c - ema13) / ema13 * 100
     动能红 = (波浪峰 > 0) & (波浪峰 > 波浪峰.shift(1))
 
-    # 通达信 CROSS(趋势线, 11)。
     低位上穿 = (
         (趋势线.shift(1) < 11)
         & (趋势线 >= 11)
@@ -388,7 +418,6 @@ def calc_signal(df):
         & (c >= 中线)
     )
 
-    # 通达信 CROSS(89, 趋势线)。
     高位区 = (趋势线 > 89) & (c > 中线)
     卖出原始 = (
         (趋势线.shift(1) >= 89)
@@ -397,8 +426,6 @@ def calc_signal(df):
         & ((c < ma10) | (diff < dea))
     )
 
-    # 状态锁：先买后卖，一波只买一次。
-    # 只判断最后一根 K 线，因此不需要逐根保存完整历史状态。
     ever_buy = False
     ever_sell = False
     last_buy = -10**18
@@ -515,7 +542,6 @@ def load_seen():
         if isinstance(data, dict):
             return data
 
-        # 兼容旧版列表格式。
         if isinstance(data, list):
             return {item: time.time() for item in data if isinstance(item, str)}
 
@@ -571,7 +597,6 @@ def scan_stocks():
             if not is_main_board(code):
                 continue
 
-            # 为了准确判断历史持仓状态，读取完整历史。
             df = read_tdx_day(path, tail=None)
             if df is None:
                 continue
@@ -616,7 +641,6 @@ def main():
             print("无新信号", flush=True)
             return
 
-        # 一次发送全部信号；钉钉失败时不更新去重状态，下次继续重试。
         summary = f"今日触发 {len(hits)} 个信号:\n"
         summary += "\n".join(item[1] for item in hits)
 
@@ -626,7 +650,6 @@ def main():
             print("钉钉推送失败，本次不保存去重状态和信号日志", flush=True)
             raise RuntimeError("钉钉推送失败，等待下一轮重试")
 
-        # 推送成功后再记录。
         for key, _, _, _, _ in hits:
             seen[key] = time.time()
 
