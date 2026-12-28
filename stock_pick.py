@@ -3,6 +3,7 @@
 GitHub Actions A股交易时间每5-15分钟选股 + 中文名补全 + 结论卡分析 + 钉钉双消息推送 + data/增量CSV
 - 仅沪深主板非ST
 - GitHub cron 仅09点启动，脚本内部轮询每15分钟执行，15:30自动退出
+- 真实代码列表优先(AKShare)，失败回退号段枚举
 - 腾讯批量快照粗筛 + 20线程并发拉腾讯日线(qfq前复权)
 - 盘中用实时快照更新当天K线
 - 增量写入 data/stock_pick_signals.csv 和 data/stock_pick_latest.csv
@@ -378,9 +379,55 @@ def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=
     })
 
 # ============================================================
-# 腾讯批量快照
+# 代码列表：真实主板非ST优先，失败回退号段枚举
 # ============================================================
+def get_real_main_board_codes():
+    """
+    优先用 AKShare 获取真实 A 股代码+名称，过滤沪深主板、非ST；
+    失败时返回 None，由调用方回退到号段枚举。
+    """
+    if ak is None:
+        return None
+    try:
+        df = ak.stock_info_a_code_name()
+        if df is None or df.empty:
+            return None
+        df = df.copy()
+        code_col = find_col(df, ['code', '代码'])
+        name_col = find_col(df, ['name', '名称'])
+        if not code_col or not name_col:
+            return None
+
+        out = []
+        for _, r in df.iterrows():
+            code = ''.join(ch for ch in str(r[code_col]) if ch.isdigit())[-6:].zfill(6)
+            name = str(r[name_col] or '').strip()
+            if not is_main_board(code):
+                continue
+            if is_bad_name(name, code):
+                continue
+            up = name.upper()
+            if 'ST' in up or '退' in name:
+                continue
+            out.append(code)
+
+        out = list(dict.fromkeys(out))
+        print(f"[代码源] AKShare 真实沪深主板非ST代码数: {len(out)}", flush=True)
+        return out
+    except Exception as e:
+        print(f"[代码源] AKShare 获取真实代码失败: {e}", flush=True)
+        return None
+
+
 def build_all_main_board_codes():
+    """
+    优先真实代码；失败才回退到号段枚举。
+    """
+    real = get_real_main_board_codes()
+    if real:
+        return real
+
+    print("[代码源] 回退到号段枚举", flush=True)
     codes = []
     for prefix in ('600', '601', '603', '605'):
         for i in range(1000):
@@ -393,6 +440,9 @@ def build_all_main_board_codes():
 def to_tencent_symbol(code: str) -> str:
     return ('sh' if code.startswith('6') else 'sz') + code
 
+# ============================================================
+# 腾讯批量快照
+# ============================================================
 def fetch_snapshot_batch(codes_batch):
     syms = ','.join(to_tencent_symbol(c) for c in codes_batch)
     url = f"http://qt.gtimg.cn/q={syms}"
