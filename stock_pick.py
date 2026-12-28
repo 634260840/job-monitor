@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-GitHub Actions A股交易时间每5‑15分钟选股 + 中文名补全 + 结论卡分析 + 钉钉双消息推送 + data/增量CSV
+GitHub Actions A股交易时间每5-15分钟选股 + 中文名补全 + 结论卡分析 + 钉钉双消息推送 + data/增量CSV
 - 仅沪深主板非ST
 - GitHub cron 仅09点启动，脚本内部轮询每15分钟执行，15:30自动退出
 - 腾讯批量快照粗筛 + 20线程并发拉腾讯日线(qfq前复权)
@@ -52,7 +52,7 @@ IO_WORKERS  = min(16, (os.cpu_count() or 4) * 2)
 TIMEOUT = 10
 
 HEADERS = {
-    "User‑Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     "Referer": "https://gu.qq.com/"
 }
@@ -68,7 +68,7 @@ def bj_now() -> datetime:
     return datetime.now(CN_TZ)
 
 def bj_now_str() -> str:
-    return bj_now().strftime("%Y‑%m‑%d %H:%M:%S")
+    return bj_now().strftime("%Y-%m-%d %H:%M:%S")
 
 # ============================================================
 # 交易时间判断
@@ -85,7 +85,7 @@ def is_a_share_trading_time(now_cn: datetime) -> bool:
 # 基础工具 / 名称判断
 # ============================================================
 def has_chinese(s: str) -> bool:
-    return bool(re.search(r'[\u4e00‑\u9fa5]', str(s or '')))
+    return bool(re.search(r'[\u4e00-\u9fa5]', str(s or '')))
 
 def is_bad_name(name: str, code: str) -> bool:
     c = ''.join(ch for ch in str(code) if ch.isdigit())[-6:].zfill(6)
@@ -102,7 +102,7 @@ def is_bad_name(name: str, code: str) -> bool:
     return False
 
 def read_csv_auto(fp):
-    for enc in ('utf‑8‑sig', 'utf‑8', 'gbk', 'gb18030'):
+    for enc in ('utf-8-sig', 'utf-8', 'gbk', 'gb18030'):
         try:
             return pd.read_csv(fp, encoding=enc)
         except UnicodeDecodeError:
@@ -148,7 +148,7 @@ def _http_fetch_name(code: str) -> str:
     try:
         url = "https://push2.eastmoney.com/api/qt/stock/get"
         params = {"secid": f"{'1' if code.startswith(('6','5','9')) else '0'}.{code}", "fields": "f57,f58"}
-        r = requests.get(url, params=params, timeout=5, headers={"User‑Agent": "Mozilla/5.0"})
+        r = requests.get(url, params=params, timeout=5, headers={"User-Agent": "Mozilla/5.0"})
         data = (r.json() or {}).get("data") or {}
         nm = data.get("f58")
         if nm and has_chinese(nm):
@@ -158,7 +158,7 @@ def _http_fetch_name(code: str) -> str:
     try:
         prefix = "sh" if code.startswith(('6','5','9')) else "sz"
         r = requests.get(f"https://hq.sinajs.cn/list={prefix}{code}", timeout=5,
-                         headers={"User‑Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"})
+                         headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"})
         m = re.search(r'"([^,"]+)', r.text)
         if m and has_chinese(m.group(1)):
             return m.group(1).strip()
@@ -166,7 +166,7 @@ def _http_fetch_name(code: str) -> str:
         pass
     try:
         prefix = "sh" if code.startswith(('6','5','9')) else "sz"
-        r = requests.get(f"https://qt.gtimg.cn/q={prefix}{code}", timeout=5, headers={"User‑Agent": "Mozilla/5.0"})
+        r = requests.get(f"https://qt.gtimg.cn/q={prefix}{code}", timeout=5, headers={"User-Agent": "Mozilla/5.0"})
         parts = r.text.split('~')
         if len(parts) > 2 and has_chinese(parts[1]):
             return parts[1].strip()
@@ -255,7 +255,7 @@ def build_global_name_map(base_dir):
     if nmap:
         try:
             cache_df = pd.DataFrame({'code': list(nmap.keys()), 'name': list(nmap.values())})
-            cache_df.to_csv(cache_p, index=False, encoding='utf‑8‑sig')
+            cache_df.to_csv(cache_p, index=False, encoding='utf-8-sig')
         except Exception:
             pass
 
@@ -352,7 +352,7 @@ def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=
     回踩 = (COUNT((L <= MA20*1.03) & (L >= MA20*0.96), 8) >= 1) | \
            (COUNT((L <= MA30*1.03) & (L >= MA30*0.96), 8) >= 1)
     企稳 = (C > O) & (C/REF(C,1) > 1.015) & (C > MA5) & (C > MA10) & (C > MA20)
-    乖离 = ((C‑MA20)/MA20 < 0.10) & ((C‑MA20)/MA20 > 0)
+    乖离 = ((C-MA20)/MA20 < 0.10) & ((C-MA20)/MA20 > 0)
 
     MAV5, MAV20 = MA(V,5), MA(V,20)
     量 = (V > MAV5*0.8) & (V < MAV20*2.5) & (V/REF(V,1) > 1.05)
@@ -720,7 +720,7 @@ def upsert_csv_incremental(path: str, new_df: pd.DataFrame, key_cols: list):
     sort_cols = [c for c in key_cols if c in merged.columns]
     if sort_cols:
         merged = merged.sort_values(sort_cols).reset_index(drop=True)
-    merged.to_csv(path, index=False, encoding='utf‑8‑sig')
+    merged.to_csv(path, index=False, encoding='utf-8-sig')
     return added, skipped
 
 def save_incremental(result_df, data_dir='data'):
@@ -731,7 +731,7 @@ def save_incremental(result_df, data_dir='data'):
 
     cols = ['date','code','name','close','换手率','选股记录时间']
     new = result_df.copy()
-    new['date'] = pd.to_datetime(new['date'], errors='coerce').dt.strftime('%Y‑%m‑%d')
+    new['date'] = pd.to_datetime(new['date'], errors='coerce').dt.strftime('%Y-%m-%d')
     new['code'] = new['code'].astype(str).str.zfill(6)
     if 'name' not in new.columns:
         new['name'] = new['code'].astype(str)
@@ -747,7 +747,7 @@ def save_incremental(result_df, data_dir='data'):
     if os.path.exists(signals_path):
         old = read_csv_auto(signals_path)
         if old is not None and not old.empty:
-            old['date'] = pd.to_datetime(old['date'], errors='coerce').dt.strftime('%Y‑%m‑%d')
+            old['date'] = pd.to_datetime(old['date'], errors='coerce').dt.strftime('%Y-%m-%d')
             old['code'] = old['code'].astype(str).str.replace('\t', '').str.strip().str.zfill(6)
             old['name'] = old['name'].astype(str)
             for c in cols:
@@ -766,11 +766,11 @@ def save_incremental(result_df, data_dir='data'):
     merged = merged.drop_duplicates(subset=['date_code'], keep='last')
     merged = merged.drop(columns=['date_code'])
     merged = merged[cols].sort_values(['date','code']).reset_index(drop=True)
-    merged.to_csv(signals_path, index=False, encoding='utf‑8‑sig')
+    merged.to_csv(signals_path, index=False, encoding='utf-8-sig')
 
     latest_date = new['date'].max() if len(new) else (merged['date'].max() if len(merged) else '')
     latest_df = merged[merged['date'] == latest_date].sort_values('code').copy() if latest_date else pd.DataFrame(columns=cols)
-    latest_df.to_csv(latest_path, index=False, encoding='utf‑8‑sig')
+    latest_df.to_csv(latest_path, index=False, encoding='utf-8-sig')
 
     print(f"增量写入: {signals_path} 总{len(merged)}行, {latest_path} 最新{len(latest_df)}行, 日期={latest_date}", flush=True)
     return merged, latest_df, latest_date
@@ -792,7 +792,7 @@ def save_analysis_incremental(analysis_df, data_dir='data'):
 
     latest_out = df.copy()
     latest_out['code'] = latest_out['code'].astype(str).apply(lambda x: f"\t{x}")
-    latest_out.to_csv(ana_latest_path, index=False, encoding='utf‑8‑sig')
+    latest_out.to_csv(ana_latest_path, index=False, encoding='utf-8-sig')
 
     added, skipped = upsert_csv_incremental(ana_all_path, df, ['cutoff','code'])
     print(f"分析递增写入: {ana_all_path} 新增{added}条, 跳过{skipped}条, 最新{len(df)}条", flush=True)
@@ -809,8 +809,8 @@ def send_dingtalk(title, markdown_text):
     if DINGTALK_SECRET:
         ts = str(round(time.time() * 1000))
         string_to_sign = f"{ts}\n{DINGTALK_SECRET}"
-        hmac_code = hmac.new(DINGTALK_SECRET.encode('utf‑8'),
-                             string_to_sign.encode('utf‑8'),
+        hmac_code = hmac.new(DINGTALK_SECRET.encode('utf-8'),
+                             string_to_sign.encode('utf-8'),
                              digestmod=hashlib.sha256).digest()
         sign = urllib.parse.quote_plus(base64.b64encode(hmac_code))
         url = f"{url}&timestamp={ts}&sign={sign}"
@@ -818,7 +818,7 @@ def send_dingtalk(title, markdown_text):
                "markdown": {"title": f"{DINGTALK_KEYWORD} {title}", "text": markdown_text}}
     try:
         r = requests.post(url, data=json.dumps(payload),
-                          headers={'Content‑Type': 'application/json'}, timeout=15)
+                          headers={'Content-Type': 'application/json'}, timeout=15)
         resp = r.json()
         if resp.get('errcode') == 0: print("[钉钉] 发送成功", flush=True)
         else: print(f"[钉钉] 发送失败: {resp}", flush=True)
@@ -857,13 +857,13 @@ def build_analysis_markdown(analysis_df, latest_date):
 # ============================================================
 def main():
     now_cn = bj_now()
-    now_str = now_cn.strftime('%Y‑%m‑%d %H:%M:%S %Z')
+    now_str = now_cn.strftime('%Y-%m-%d %H:%M:%S %Z')
     print("北京时间:", now_str, flush=True)
     print("触发方式:", GITHUB_EVENT or "local", flush=True)
 
     manual_run = (GITHUB_EVENT == "workflow_dispatch")
     if not (is_a_share_trading_time(now_cn) or FORCE_RUN or manual_run):
-        print("当前非A股交易时间（周一至周五 09:30‑11:30 / 13:00‑15:00），跳过本次运行", flush=True)
+        print("当前非A股交易时间（周一至周五 09:30-11:30 / 13:00-15:00），跳过本次运行", flush=True)
         return
 
     if manual_run and not is_a_share_trading_time(now_cn):
@@ -920,14 +920,14 @@ def main():
     result = pd.concat(all_signals, ignore_index=True)
     result = result[['date','code','name','close','换手率']].sort_values(['date','code'])
     result['code'] = result['code'].astype(str).str.zfill(6)
-    result['date'] = pd.to_datetime(result['date'], errors='coerce').dt.strftime('%Y‑%m‑%d')
+    result['date'] = pd.to_datetime(result['date'], errors='coerce').dt.strftime('%Y-%m-%d')
     result['name'] = result['name'].astype(str)
     result['选股记录时间'] = bj_now_str()
 
-    result.to_csv('result_all.csv', index=False, encoding='utf‑8‑sig')
+    result.to_csv('result_all.csv', index=False, encoding='utf-8-sig')
     merged, latest_df, latest_date = save_incremental(result, data_dir='data')
     latest_out = latest_df.copy()
-    latest_out.to_csv('result_latest.csv', index=False, encoding='utf‑8‑sig')
+    latest_out.to_csv('result_latest.csv', index=False, encoding='utf-8-sig')
 
     latest_codes = latest_df['code'].astype(str).str.zfill(6).unique().tolist()
     print(f"[名称补全] 仅对最新选出的 {len(latest_codes)} 只补全中文名...", flush=True)
@@ -948,10 +948,10 @@ def main():
                         if mask.any():
                             hist.loc[mask, 'name'] = str(nm)
                 hist['name'] = hist['name'].astype(str)
-                hist.to_csv(path, index=False, encoding='utf‑8‑sig')
+                hist.to_csv(path, index=False, encoding='utf-8-sig')
 
-    latest_df.to_csv(os.path.join('data', 'stock_pick_latest.csv'), index=False, encoding='utf‑8‑sig')
-    latest_df.to_csv('result_latest.csv', index=False, encoding='utf‑8‑sig')
+    latest_df.to_csv(os.path.join('data', 'stock_pick_latest.csv'), index=False, encoding='utf-8-sig')
+    latest_df.to_csv('result_latest.csv', index=False, encoding='utf-8-sig')
 
     print(f"\n最新交易日 [{latest_date}] 选出 (共 {len(latest_df)} 只):", flush=True)
     for i, (_, r) in enumerate(latest_df.iterrows(), 1):
@@ -979,7 +979,7 @@ def main():
     print(f"分析完成，耗时 {time.time()-t1:.1f}s", flush=True)
 
     save_analysis_incremental(analysis_df, data_dir='data')
-    analysis_df.to_csv('analysis_latest.csv', index=False, encoding='utf‑8‑sig')
+    analysis_df.to_csv('analysis_latest.csv', index=False, encoding='utf-8-sig')
     upsert_csv_incremental('analysis_all.csv', analysis_df, ['cutoff','code'])
 
     ana_md = build_analysis_markdown(analysis_df, cutoff)
@@ -1012,13 +1012,13 @@ def loop_run():
         now_cn = bj_now()
         hh, mm = now_cn.hour, now_cn.minute
         if hh > 15 or (hh == 15 and mm >= 30):
-            print(f"当前时间 {now_cn.strftime('%Y‑%m‑%d %H:%M:%S')}，超过15:30，结束当日轮询。", flush=True)
+            print(f"当前时间 {now_cn.strftime('%Y-%m-%d %H:%M:%S')}，超过15:30，结束当日轮询。", flush=True)
             break
         if now_cn.weekday() >= 5:
             print("周末，退出轮询", flush=True)
             break
 
-        print(f"\n========== 轮询迭代开始 {now_cn.strftime('%Y‑%m‑%d %H:%M:%S')} ==========", flush=True)
+        print(f"\n========== 轮询迭代开始 {now_cn.strftime('%Y-%m-%d %H:%M:%S')} ==========", flush=True)
         try:
             main()
         except Exception as e:
