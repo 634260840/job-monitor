@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
 GitHub Actions A股交易时间选股 + 中文名补全 + 结论卡分析 + 钉钉双消息推送 + data/增量CSV
-核心规则：
-- 严格只在 A 股交易时段内执行选股：09:30–11:30、13:00–15:00（交易日）
-- 一次启动后，在交易时段内每15分钟自动运行，午休休眠，15:00收盘退出
-- 非交易时间默认不运行；仅 FORCE_RUN=1 时强制单次执行用于测试
+修复重点：
+1. 严格只在 A 股交易时段内执行选股：09:30–11:30、13:00–15:00（交易日）
+2. 盘中和盘后统一坚持：昨日已是严格多头排列且均线持续向上，今日实时不得靠脉冲拉翘均线
+3. 盘中成交量使用量比温和放量 + 时间折算预估全天量，彻底过滤“脉冲爆量”
+4. 过滤冲高回落长上影、涨幅过大、乖离过大脉冲票
+5. 只输出当天选股，不拿历史旧日期凑数
 """
 import os
 os.environ["TQDM_DISABLE"] = "1"
@@ -63,7 +65,6 @@ GLOBAL_NAME_MAP = {}
 GLOBAL_MAIN_CODES = None
 
 FALLBACK_HOLIDAYS = {
-    # 2024
     "2024-01-01",
     "2024-02-09", "2024-02-12", "2024-02-13", "2024-02-14", "2024-02-15", "2024-02-16",
     "2024-04-04", "2024-04-05",
@@ -71,14 +72,12 @@ FALLBACK_HOLIDAYS = {
     "2024-06-10",
     "2024-09-16", "2024-09-17",
     "2024-10-01", "2024-10-02", "2024-10-03", "2024-10-04", "2024-10-07",
-    # 2025
     "2025-01-01",
     "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31", "2025-02-03", "2025-02-04",
     "2025-04-04",
     "2025-05-01", "2025-05-02", "2025-05-05",
     "2025-06-02",
     "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08",
-    # 2026
     "2026-01-01", "2026-01-02",
     "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20",
     "2026-04-06",
@@ -93,7 +92,7 @@ TRADE_DATE_TRIED = False
 
 
 # ============================================================
-# 北京时间工具
+# 北京时间与交易时段工具
 # ============================================================
 def bj_now() -> datetime:
     return datetime.now(CN_TZ)
@@ -101,10 +100,18 @@ def bj_now() -> datetime:
 def bj_now_str() -> str:
     return bj_now().strftime("%Y-%m-%d %H:%M:%S")
 
+def trading_elapsed_minutes(now_cn: datetime) -> int:
+    """当天已交易分钟数（09:30-11:30 120分钟；13:00-15:00 再加120分钟）"""
+    t = now_cn.time()
+    if dtime(9, 30) <= t <= dtime(11, 30):
+        base = now_cn.replace(hour=9, minute=30, second=0, microsecond=0)
+        return max(1, int((now_cn - base).total_seconds() // 60))
+    if dtime(13, 0) <= t <= dtime(15, 0):
+        base = now_cn.replace(hour=13, minute=0, second=0, microsecond=0)
+        return 120 + max(1, int((now_cn - base).total_seconds() // 60))
+    return 0
 
-# ============================================================
-# 交易日 & 交易时段判断
-# ============================================================
+
 def _save_trade_dates(s: set, path: str):
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -454,9 +461,10 @@ def is_main_board(code: str) -> bool:
 
 
 # ============================================================
-# 公式计算
+# 公式计算（强化严格多头+排除脉冲）
 # ============================================================
-def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=50):
+def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=50,
+                 is_intraday=False, liangbi=0.0, elapsed_min=0):
     C = df['close']; O = df['open']; H = df['high']; L = df['low']; V = df['volume']
     MA5, MA10 = MA(C,5), MA(C,10)
     MA20, MA30, MA60 = MA(C,20), MA(C,30), MA(C,60)
@@ -473,33 +481,113 @@ def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=
     非ST = not is_st
     财务 = (net_profit > 0) and (revenue > 0) and (debt_ratio < 80)
     无闪崩 = (C > 2) & (V > 0) & (COUNT(C / REF(C,1) < 0.92, 15) == 0)
-    趋势 = (MA20 > MA30) & (MA30 > MA60) & (MA20 > REF(MA20,1)) & (MA30 > REF(MA30,1))
-    多头 = (MA5 >= MA10*0.995) & (MA10 >= MA20*0.995) & (MA20 > MA30)
 
-    mx = pd.concat([MA5,MA10,MA20], axis=1).max(axis=1)
-    mn = pd.concat([MA5,MA10,MA20], axis=1).min(axis=1)
-    紧凑 = safe_div(mx, mn) < 1.05
+    # 严格多头排列：不允许0.995容差放行轻微空头
+    多头 = (MA5 > MA10) & (MA10 > MA20) & (MA20 > MA30) & (MA30 > MA60)
 
-    发散 = (C > MA5) & (MA5 > REF(MA5,1)) & (MA10 > REF(MA10,1)) & (紧凑 | (MA5 > MA10))
-    回踩 = (COUNT((L <= MA20*1.03) & (L >= MA20*0.96), 8) >= 1) | \
-           (COUNT((L <= MA30*1.03) & (L >= MA30*0.96), 8) >= 1)
-    企稳 = (C > O) & (C/REF(C,1) > 1.015) & (C > MA5) & (C > MA10) & (C > MA20)
-    乖离 = ((C-MA20)/MA20 < 0.10) & ((C-MA20)/MA20 > 0)
+    # 均线持续向上，不是单日脉冲拉翘
+    趋势 = (
+        (MA20 > REF(MA20, 1)) &
+        (MA30 > REF(MA30, 1)) &
+        (MA60 >= REF(MA60, 1)) &
+        (MA5 > REF(MA5, 1)) &
+        (MA10 > REF(MA10, 1))
+    )
+    趋势持续 = (
+        (COUNT(MA20 > REF(MA20, 1), 3) == 3) &
+        (COUNT(MA30 > REF(MA30, 1), 3) == 3) &
+        (COUNT(MA5 > REF(MA5, 1), 2) == 2) &
+        (COUNT(MA10 > REF(MA10, 1), 2) == 2)
+    )
 
-    MAV5, MAV20 = MA(V,5), MA(V,20)
-    量 = (V > MAV5*0.8) & (V < MAV20*2.5) & (V/REF(V,1) > 1.05)
+    紧凑 = safe_div(pd.concat([MA5,MA10,MA20], axis=1).max(axis=1),
+                    pd.concat([MA5,MA10,MA20], axis=1).min(axis=1)) < 1.05
+
+    # 发散不再用紧凑放行 MA5 < MA10，必须严格多头
+    发散 = (
+        (C > MA5) &
+        (MA5 > MA10) &
+        (MA10 > MA20) &
+        (MA5 > REF(MA5, 1)) &
+        (MA10 > REF(MA10, 1))
+    )
+
+    回踩 = (
+        (COUNT((L <= MA20*1.03) & (L >= MA20*0.96), 8) >= 1) |
+        (COUNT((L <= MA30*1.03) & (L >= MA30*0.96), 8) >= 1)
+    )
+
+    # 企稳：限制涨幅区间，要求接近日内高位，过滤冲高回落脉冲
+    企稳 = (
+        (C > O) &
+        (C / REF(C, 1) > 1.015) &
+        (C / REF(C, 1) < 1.075) &
+        (C > MA5) & (C > MA10) & (C > MA20) &
+        (H > 0) & (C >= H * 0.985)
+    )
+
+    # 乖离：不能远离MA20，过滤脉冲急拉
+    乖离 = ((C - MA20) / MA20 < 0.08) & ((C - MA20) / MA20 > 0.005)
+
+    MAV5, MAV20 = MA(V, 5), MA(V, 20)
+
+    # 完整日线成交量条件（历史行+盘后使用）
+    完整量条件 = (
+        (V > MAV5 * 0.8) &
+        (V < MAV20 * 2.5) &
+        (V / REF(V, 1) > 1.05) &
+        (V / REF(V, 1) < 3.5)
+    )
 
     if capital and capital > 0:
         换手_ser = (V * 100.0) / capital * 100
-        换手 = 换手_ser < 8
+        完整换手 = (换手_ser < 8) & (换手_ser > 0.3)
     else:
         换手_ser = pd.Series(np.nan, index=C.index)
-        换手 = pd.Series(True, index=C.index)
+        完整换手 = pd.Series(True, index=C.index)
 
-    KDJ = (K > D) & (J > REF(J,1)) & (K > 45) & (K < 88)
+    量 = 完整量条件.copy()
+    换手 = 完整换手.copy()
 
-    cond = (非ST & 财务 & 无闪崩 & 趋势 & 多头 & 发散 & 回踩 &
+    # 盘中：仅对最后一行（今日实时K线）用温和量比+预估全天量，避免部分量硬比全天导致只选爆量脉冲
+    if is_intraday and len(df) > 0:
+        last_idx = df.index[-1]
+        if capital and capital > 0 and elapsed_min > 0:
+            v_last = float(V.iloc[-1])
+            est_v = v_last * 240.0 / max(elapsed_min, 30)
+            mav5_last = float(MAV5.iloc[-1]) if pd.notna(MAV5.iloc[-1]) else np.nan
+            mav20_last = float(MAV20.iloc[-1]) if pd.notna(MAV20.iloc[-1]) else np.nan
+            refv_last = float(REF(V, 1).iloc[-1]) if pd.notna(REF(V, 1).iloc[-1]) else np.nan
+
+            lb_ok = True
+            if liangbi and liangbi > 0:
+                lb_ok = (liangbi >= 0.8) and (liangbi <= 2.8)
+
+            est_ok = True
+            if not np.isnan(mav5_last) and mav5_last > 0:
+                est_ok = est_ok and (est_v > mav5_last * 0.75)
+            if not np.isnan(mav20_last) and mav20_last > 0:
+                est_ok = est_ok and (est_v < mav20_last * 2.2)
+            if not np.isnan(refv_last) and refv_last > 0:
+                est_ok = est_ok and (est_v / refv_last < 3.0) and (est_v / refv_last > 0.85)
+
+            turn_last = float(换手_ser.iloc[-1]) if pd.notna(换手_ser.iloc[-1]) else np.nan
+            est_turn = turn_last * 240.0 / max(elapsed_min, 30) if not np.isnan(turn_last) else np.nan
+            turn_ok = True
+            if not np.isnan(turn_last):
+                turn_ok = (turn_last < 6) and (turn_last > 0.05)
+            if not np.isnan(est_turn):
+                turn_ok = turn_ok and (est_turn < 10) and (est_turn > 0.5)
+
+            量.iloc[-1] = bool(lb_ok and est_ok)
+            换手.iloc[-1] = bool(turn_ok)
+
+    KDJ = (K > D) & (J > REF(J, 1)) & (K > 45) & (K < 85)
+
+    cond = (非ST & 财务 & 无闪崩 & 趋势 & 趋势持续 & 多头 & 发散 & 回踩 &
             企稳 & 乖离 & 量 & 换手 & KDJ).fillna(False)
+
+    # FILTER 用严格 cond，避免10天内重复
     选股 = FILTER(cond, 10)
 
     return pd.DataFrame({
@@ -532,7 +620,7 @@ def get_real_main_board_codes():
         return local_codes
 
     if ak is not None:
-        for attempt in range(3):
+        for _ in range(3):
             try:
                 df = ak.stock_info_a_code_name()
                 if df is not None and not df.empty:
@@ -604,11 +692,13 @@ def fetch_snapshot_batch(codes_batch):
         r.encoding = 'gbk'
         text = r.text
         for line in text.strip().split('\n'):
-            if '="' not in line: continue
+            if '="' not in line:
+                continue
             key, val = line.split('="', 1)
             val = val.rstrip('";')
             parts = val.split('~')
-            if len(parts) < 50: continue
+            if len(parts) < 50:
+                continue
             code = key.split('_')[-1][2:]
             name = parts[1].strip()
             price = float(parts[3]) if parts[3] else 0.0
@@ -620,12 +710,14 @@ def fetch_snapshot_batch(codes_batch):
             low_p = float(parts[34]) if len(parts) > 34 and parts[34] else 0.0
             turn = float(parts[38]) if len(parts) > 38 and parts[38] else 0.0
             float_mv = float(parts[44]) if len(parts) > 44 and parts[44] else 0.0
+            liangbi = float(parts[49]) if len(parts) > 49 and parts[49] else 0.0
             out[code] = {
                 'code': code, 'name': name, 'price': price,
                 'pre_close': pre_close, 'open': open_p,
                 'high': high_p, 'low': low_p,
                 'pct': pct, 'vol_hand': vol_hand,
-                'float_mv': float_mv, 'turn': turn
+                'float_mv': float_mv, 'turn': turn,
+                'liangbi': liangbi
             }
     except Exception:
         pass
@@ -656,7 +748,8 @@ def fetch_daily_tx(code: str):
                 return None
             rows = []
             for k in klines:
-                if len(k) < 6: continue
+                if len(k) < 6:
+                    continue
                 rows.append((
                     pd.to_datetime(k[0], errors='coerce'),
                     float(k[1]), float(k[3]), float(k[4]), float(k[2]),
@@ -664,7 +757,8 @@ def fetch_daily_tx(code: str):
                 ))
             df = pd.DataFrame(rows, columns=['date','open','high','low','close','volume'])
             df = df.dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
-            if len(df) < 60: return None
+            if len(df) < 60:
+                return None
             if len(df) > KEEP_BARS:
                 df = df.iloc[-KEEP_BARS:].reset_index(drop=True)
             return df
@@ -676,15 +770,72 @@ def fetch_daily_tx(code: str):
 def rough_filter(snap_item):
     name = snap_item['name']
     price = snap_item['price']
+    open_p = snap_item.get('open', 0.0)
+    high_p = snap_item.get('high', 0.0)
     pct = snap_item['pct']
     turn = snap_item['turn']
     float_mv = snap_item['float_mv']
+    liangbi = snap_item.get('liangbi', 0.0)
 
-    if price <= 2: return False
-    if 'ST' in name.upper() or '退' in name: return False
-    if pct <= 1.5: return False
-    if turn <= 0 or turn >= 8: return False
-    if float_mv <= 10 or float_mv > 5000: return False
+    if price <= 2:
+        return False
+    if 'ST' in name.upper() or '退' in name:
+        return False
+
+    # 过滤脉冲暴涨/太弱
+    if pct <= 1.5 or pct >= 7.5:
+        return False
+    if turn <= 0 or turn >= 8:
+        return False
+    if float_mv <= 10 or float_mv > 5000:
+        return False
+
+    # 过滤冲高回落：现价低于开盘，或长上影
+    if open_p > 0 and price < open_p:
+        return False
+    if high_p > 0 and price > 0:
+        if (high_p - price) / price > 0.025:
+            return False
+
+    # 盘中量比：过滤缩量反弹和爆量脉冲
+    if liangbi and liangbi > 0:
+        if liangbi < 0.7 or liangbi > 3.0:
+            return False
+
+    return True
+
+
+def _calc_prev_ma_strict(df_hist: pd.DataFrame) -> bool:
+    """检查昨日及以前是否已经是严格多头排列且均线持续向上"""
+    if df_hist is None or len(df_hist) < 60:
+        return False
+    C = df_hist['close']
+    MA5 = MA(C, 5); MA10 = MA(C, 10)
+    MA20 = MA(C, 20); MA30 = MA(C, 30); MA60 = MA(C, 60)
+
+    if len(C) < 60:
+        return False
+
+    # 最新完整日（昨日）必须严格多头
+    m5 = MA5.iloc[-1]; m10 = MA10.iloc[-1]
+    m20 = MA20.iloc[-1]; m30 = MA30.iloc[-1]; m60 = MA60.iloc[-1]
+    if not (m5 > m10 > m20 > m30 > m60):
+        return False
+
+    # 均线向上且不是单日拉翘
+    if not (m20 > MA20.iloc[-2] and m30 > MA30.iloc[-2] and m60 >= MA60.iloc[-2]):
+        return False
+    if not (m5 > MA5.iloc[-2] and m10 > MA10.iloc[-2]):
+        return False
+
+    # 过去3日MA20/MA30持续上升
+    if len(C) < 63:
+        return False
+    if not (MA20.iloc[-1] > MA20.iloc[-2] > MA20.iloc[-3]):
+        return False
+    if not (MA30.iloc[-1] > MA30.iloc[-2] > MA30.iloc[-3]):
+        return False
+
     return True
 
 
@@ -692,11 +843,25 @@ def process_one(snap_item):
     code = snap_item['code']
     name = snap_item['name']
     try:
-        df = fetch_daily_tx(code)
-        if df is None: return None
+        df_raw = fetch_daily_tx(code)
+        if df_raw is None:
+            return None
 
+        today = pd.Timestamp(bj_now().date())
+        df_raw['date'] = pd.to_datetime(df_raw['date'], errors='coerce')
+        df_raw = df_raw.dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
+
+        # 先拆出昨日及以前的完整K线
+        df_hist = df_raw[df_raw['date'].dt.normalize() < today].reset_index(drop=True)
+        if len(df_hist) > KEEP_BARS:
+            df_hist = df_hist.iloc[-KEEP_BARS:].reset_index(drop=True)
+
+        # 核心：昨日必须先严格多头向上，防止今日脉冲把下跌均线拉翘
+        if not _calc_prev_ma_strict(df_hist):
+            return None
+
+        # 注入今日实时K线
         if snap_item['price'] > 0:
-            today = pd.Timestamp(bj_now().date())
             realtime_row = {
                 'date': today,
                 'open': snap_item['open'] if snap_item['open'] > 0 else snap_item['price'],
@@ -705,15 +870,9 @@ def process_one(snap_item):
                 'close': snap_item['price'],
                 'volume': snap_item['vol_hand'],
             }
-            if len(df) > 0 and df['date'].iloc[-1].date() == today.date():
-                idx = df.index[-1]
-                df.at[idx, 'open'] = realtime_row['open']
-                df.at[idx, 'high'] = realtime_row['high']
-                df.at[idx, 'low'] = realtime_row['low']
-                df.at[idx, 'close'] = realtime_row['close']
-                df.at[idx, 'volume'] = realtime_row['volume']
-            else:
-                df = pd.concat([df, pd.DataFrame([realtime_row])], ignore_index=True)
+            df = pd.concat([df_hist, pd.DataFrame([realtime_row])], ignore_index=True)
+        else:
+            return None
 
         df['date'] = pd.to_datetime(df['date'], errors='coerce')
         df = df.dropna(subset=['date','close']).sort_values('date').reset_index(drop=True)
@@ -724,14 +883,29 @@ def process_one(snap_item):
         if snap_item['float_mv'] > 0 and snap_item['price'] > 0:
             capital = snap_item['float_mv'] * 1e8 / snap_item['price']
 
-        res = calc_signals(df, name, code, capital=capital)
-        picks = res[res['选股'] == True][['date','close','换手率']].copy()
-        if len(picks) == 0: return None
+        now_cn = bj_now()
+        elapsed_min = trading_elapsed_minutes(now_cn)
+        is_intraday = elapsed_min > 0 and elapsed_min < 238
+
+        res = calc_signals(
+            df, name, code, capital=capital,
+            is_intraday=is_intraday,
+            liangbi=snap_item.get('liangbi', 0.0),
+            elapsed_min=elapsed_min
+        )
+
+        # 只取今天的选股，不再拿历史旧日期凑数
+        picks = res[
+            (res['选股'] == True) &
+            (res['date'].dt.normalize() == today)
+        ][['date','close','换手率']].copy()
+
+        if len(picks) == 0:
+            return None
+
         picks['code'] = code
         picks['name'] = name
-        today = pd.Timestamp(bj_now().date())
-        mask_today = picks['date'].dt.normalize() == today
-        picks.loc[mask_today, '换手率'] = snap_item['turn']
+        picks.loc[:, '换手率'] = snap_item['turn']
         return picks
     except Exception:
         return None
@@ -1055,14 +1229,13 @@ def build_analysis_markdown(analysis_df, latest_date):
 
 
 # ============================================================
-# 单次执行主逻辑（严格按交易时间判断）
+# 单次执行主逻辑
 # ============================================================
 def main():
     now_cn = bj_now()
     print("北京时间:", now_cn.strftime('%Y-%m-%d %H:%M:%S %Z'), flush=True)
     print("触发方式:", GITHUB_EVENT or "local", flush=True)
 
-    # 严格判断：不在交易时间，只有 FORCE_RUN=1 才允许测试运行
     if not is_a_share_trading_time(now_cn):
         if FORCE_RUN:
             print("[FORCE_RUN=1] 当前非交易时间，强制测试运行一次", flush=True)
@@ -1093,7 +1266,7 @@ def main():
     if not candidates:
         print("粗筛后无候选", flush=True)
         if SEND_IF_EMPTY:
-            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD} {now_cn.strftime('%H:%M')}\n今日无选出标的")
+            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD} {now_cn.strftime('%H:%M')}\n今日无符合严格多头趋势的标的")
         return
 
     all_signals = []
@@ -1114,9 +1287,9 @@ def main():
     print(f"计算完成，耗时 {time.time()-t0:.1f}s，信号票 {ok}", flush=True)
 
     if not all_signals:
-        print("无信号", flush=True)
+        print("无信号（严格多头趋势过滤后）", flush=True)
         if SEND_IF_EMPTY:
-            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD} {now_cn.strftime('%H:%M')}\n今日无选出标的")
+            send_dingtalk("无信号", f"### {DINGTALK_KEYWORD} {now_cn.strftime('%H:%M')}\n今日无符合严格多头趋势的标的")
         return
 
     result = pd.concat(all_signals, ignore_index=True)
@@ -1161,7 +1334,7 @@ def main():
 
     lines = [
         f"### {DINGTALK_KEYWORD}信号 · {latest_date} {now_cn.strftime('%H:%M')}",
-        f"> 沪深主板非ST | 共 **{len(latest_df)}** 只｜北京时间 {bj_now_str()}",
+        f"> 严格多头向上趋势 | 共 **{len(latest_df)}** 只｜北京时间 {bj_now_str()}",
         "",
         "| 代码 | 名称 | 现价/收盘 | 换手率 |",
         "|---|---|---|---|",
@@ -1189,7 +1362,7 @@ def main():
 
 
 # ============================================================
-# 外层状态机（交易时间才运行，每15分钟对齐）
+# 外层状态机
 # ============================================================
 def _sleep_until(target_dt: datetime, max_chunk: int = 300, label: str = ""):
     while True:
@@ -1203,23 +1376,12 @@ def _sleep_until(target_dt: datetime, max_chunk: int = 300, label: str = ""):
 
 
 def _next_15min_boundary(now: datetime) -> datetime:
-    """返回严格晚于 now 的下一个 15 分钟整点"""
     base = now.replace(second=0, microsecond=0)
     add = 15 - (base.minute % 15)
     return base + timedelta(minutes=add)
 
 
 def loop_run():
-    """
-    严格规则：
-    1) FORCE_RUN=1：强制单次执行 main() 后退出
-    2) 其余任何触发方式（包括手动 workflow_dispatch）：
-       - 非交易日 → 立即退出（不运行）
-       - 当前时间 < 09:30 → 等待到 09:30
-       - 09:30–11:30 / 13:00–15:00 → 每轮运行前二次确认交易时间，执行 main()，对齐到下一个15分钟
-       - 11:30–13:00 → 等待到 13:00
-       - >= 15:00 → 立即退出
-    """
     now = bj_now()
     print("===== 启动A股交易时间轮询状态机 =====", flush=True)
     print(f"当前北京时间: {now:%Y-%m-%d %H:%M:%S}  (weekday={now.weekday()})", flush=True)
@@ -1242,29 +1404,24 @@ def loop_run():
         d = now.date()
         t = now.time()
 
-        # 非交易日：直接退出
         if not is_trading_day(d):
             print(f"[{now:%Y-%m-%d %H:%M}] 非交易日（{d.isoformat()}），退出", flush=True)
             return
 
-        # 收盘后：直接退出
         if t >= dtime(15, 0):
             print(f"[{now:%Y-%m-%d %H:%M}] 已收盘（15:00后），退出", flush=True)
             return
 
-        # 未开盘：等到 09:30
         if t < dtime(9, 30):
             target = now.replace(hour=9, minute=30, second=0, microsecond=0)
             _sleep_until(target, label="等待开盘 09:30")
             continue
 
-        # 午休：等到 13:00
         if dtime(11, 30) <= t < dtime(13, 0):
             target = now.replace(hour=13, minute=0, second=0, microsecond=0)
             _sleep_until(target, label="午休等待 13:00")
             continue
 
-        # 到这里一定在交易时段内（再次严格确认）
         if is_a_share_trading_time(now):
             print(f"\n========== 轮询迭代开始 {now:%Y-%m-%d %H:%M:%S} ==========", flush=True)
             try:
@@ -1275,10 +1432,8 @@ def loop_run():
         else:
             print(f"[{now:%H:%M:%S}] 非交易时段，跳过执行", flush=True)
 
-        # 对齐到下一个 15 分钟（但若下一轮进入午休/收盘，下一循环会处理等待/退出）
         now_after = bj_now()
         sleep_to = _next_15min_boundary(now_after)
-        # 不跨越当天 15:00
         close_dt = now_after.replace(hour=15, minute=0, second=0, microsecond=0)
         if sleep_to > close_dt:
             sleep_to = close_dt
