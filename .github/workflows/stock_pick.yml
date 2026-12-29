@@ -2,19 +2,19 @@ name: 每日主板选股推送钉钉
 
 on:
   schedule:
-    - cron: '0 1 * * 1-5'
+    - cron: '0 1 * * 1-5'   # UTC 01:00 = 北京 09:00，脚本内部等待到 09:30 开盘
   workflow_dispatch:
     inputs:
       force_run:
         description: '非交易时间也强制运行测试(1=开启)'
         required: false
-        default: '0'
+        default: '1'
 
 permissions:
   contents: write
 
 concurrency:
-  group: stock-pick-${{ github.ref }}
+  group: stock-pick-daily
   cancel-in-progress: true
 
 jobs:
@@ -22,6 +22,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 390
     steps:
+      - name: 打印触发信息
+        run: |
+          echo "event_name=${{ github.event_name }}"
+          echo "force_run=${{ github.event.inputs.force_run }}"
+          echo "now_bj=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')"
+          echo "now_utc=$(date -u '+%Y-%m-%d %H:%M:%S %Z')"
+
       - name: 检出代码
         uses: actions/checkout@v4
         with:
@@ -37,14 +44,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: 运行选股脚本（内部轮询）
+      - name: 运行选股脚本（内部状态机：等待开盘→每15分钟轮询→收盘退出）
         env:
           TZ: Asia/Shanghai
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
           DINGTALK_KEYWORD: 选股
           SEND_IF_EMPTY: "1"
-          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_run || '0' }}
+          # 手动触发一律强制单次执行；定时触发按状态机运行
+          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
         run: python stock_pick.py
 
       - name: 上传结果文件
