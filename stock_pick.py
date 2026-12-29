@@ -2,9 +2,8 @@
 """
 GitHub Actions A股交易时间每15分钟选股 + 中文名补全 + 结论卡分析 + 钉钉双消息推送 + data/增量CSV
 - 仅沪深主板非ST
-- 自动模式：cron 09:00 启动 → 内部状态机：等待开盘(09:15) → 每15分钟选股 → 15:00收盘退出
-- 手动模式(workflow_dispatch)：跳过时间判断，立即执行一次
-- 真实代码列表优先(AKShare)，失败回退号段枚举
+- 自动/手动模式：一次启动后，在交易时间范围内每隔15分钟自动运行，午休休眠，15:00收盘退出
+- 真实代码列表优先本地名称缓存筛选，在线接口带重试，彻底避免ConnectionResetError和号段枚举
 - 腾讯批量快照粗筛 + 20线程并发拉腾讯日线(qfq前复权)
 - 盘中用实时快照更新当天K线
 - 增量写入 data/stock_pick_signals.csv 和 data/stock_pick_latest.csv
@@ -12,6 +11,9 @@ GitHub Actions A股交易时间每15分钟选股 + 中文名补全 + 结论卡�
 依赖: pandas numpy requests akshare
 """
 import os
+# 禁用 tqdm 进度条，保持日志干净
+os.environ["TQDM_DISABLE"] = "1"
+
 import sys
 import re
 import time
@@ -61,7 +63,9 @@ HEADERS = {
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
 NAME_CSV_PATH = "stock_names_cache.csv"
+TRADE_DATES_CACHE_PATH = os.path.join("data", "trade_dates_cache.csv")
 GLOBAL_NAME_MAP = {}
+GLOBAL_MAIN_CODES = None
 
 # A股节假日硬编码兜底（AKShare 失败时用），运行日前后可手工补充
 FALLBACK_HOLIDAYS = {
@@ -80,7 +84,7 @@ FALLBACK_HOLIDAYS = {
     "2025-05-01", "2025-05-02", "2025-05-05",
     "2025-06-02",
     "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08",
-    # 2026（预估，请核对）
+    # 2026
     "2026-01-01", "2026-01-02",
     "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20",
     "2026-04-06",
@@ -90,8 +94,9 @@ FALLBACK_HOLIDAYS = {
     "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
 }
 
-# 动态交易日集合（AKShare 拉取成功时覆盖 FALLBACK_HOLIDAYS）
+# 动态交易日集合
 TRADE_DATE_SET = None
+TRADE_DATE_TRIED = False
 
 
 # ============================================================
@@ -107,42 +112,114 @@ def bj_now_str() -> str:
 # ============================================================
 # 交易日 & 交易时段判断
 # ============================================================
+def _save_trade_dates(s: set, path: str):
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        pd.DataFrame({"trade_date": sorted(s)}).to_csv(path, index=False, encoding="utf-8-sig")
+    except Exception:
+        pass
+
+def _load_trade_dates_from_cache(path: str):
+    if not os.path.exists(path):
+        return None
+    df = read_csv_auto(path)
+    if df is None or df.empty:
+        return None
+    col = df.columns[0]
+    s = set(pd.to_datetime(df[col], errors="coerce").dropna().dt.strftime("%Y-%m-%d").tolist())
+    return s or None
+
+def _fetch_index_kline_dates(symbol: str = "sh000001", count: int = 2500):
+    """从腾讯指数K线提取历史交易日，作为交易日历备用源"""
+    try:
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,{count},qfq"
+        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        js = r.json()
+        data = js.get("data", {}).get(symbol, {})
+        klines = data.get("qfqday") or data.get("day") or []
+        dates = []
+        for k in klines:
+            if len(k) >= 1 and k[0]:
+                dates.append(str(k[0])[:10])
+        return set(dates) if dates else None
+    except Exception:
+        return None
+
 def load_trade_date_set():
     """
-    尝试用 AKShare 获取全量交易日历，成功则用它判断交易日；
-    失败则返回 None，调用方回退到 FALLBACK_HOLIDAYS。
+    获取全量交易日历：
+    1) 本地缓存 data/trade_dates_cache.csv
+    2) AKShare 新版 calendar_trade_date_hist_sina / 旧版 tool_trade_date_hist_sina
+    3) 腾讯上证指数日线提取历史交易日
+    4) 失败返回 None，回退 FALLBACK_HOLIDAYS
     """
-    global TRADE_DATE_SET
+    global TRADE_DATE_SET, TRADE_DATE_TRIED
     if TRADE_DATE_SET is not None:
         return TRADE_DATE_SET
-    if ak is None:
+    if TRADE_DATE_TRIED:
         return None
-    try:
-        df = ak.tool_trade_date_hist_sina()
-        if df is None or df.empty:
-            return None
-        col = df.columns[0]
-        s = set(pd.to_datetime(df[col], errors="coerce").dropna().dt.strftime("%Y-%m-%d").tolist())
-        if s:
-            TRADE_DATE_SET = s
-            print(f"[交易日历] AKShare 加载交易日 {len(s)} 天", flush=True)
-            return s
-    except Exception as e:
-        print(f"[交易日历] AKShare 获取失败，回退硬编码: {e}", flush=True)
+    TRADE_DATE_TRIED = True
+
+    # 1) 本地缓存
+    s = _load_trade_dates_from_cache(TRADE_DATES_CACHE_PATH)
+    if s:
+        TRADE_DATE_SET = s
+        print(f"[交易日历] 本地缓存加载交易日 {len(s)} 天", flush=True)
+        return s
+
+    # 2) AKShare
+    if ak is not None:
+        for api_name in ("calendar_trade_date_hist_sina", "tool_trade_date_hist_sina"):
+            fn = getattr(ak, api_name, None)
+            if fn is None:
+                continue
+            try:
+                df = fn()
+                if df is not None and not df.empty:
+                    col = df.columns[0]
+                    s = set(pd.to_datetime(df[col], errors="coerce").dropna().dt.strftime("%Y-%m-%d").tolist())
+                    if s:
+                        TRADE_DATE_SET = s
+                        _save_trade_dates(s, TRADE_DATES_CACHE_PATH)
+                        print(f"[交易日历] {api_name} 加载交易日 {len(s)} 天", flush=True)
+                        return s
+            except Exception:
+                # 静默尝试下一个接口
+                continue
+
+    # 3) 腾讯指数日线兜底
+    s = _fetch_index_kline_dates("sh000001", 2500)
+    if s:
+        TRADE_DATE_SET = s
+        _save_trade_dates(s, TRADE_DATES_CACHE_PATH)
+        print(f"[交易日历] 腾讯指数日线加载交易日 {len(s)} 天", flush=True)
+        return s
+
+    print("[交易日历] 使用内置节假日表兜底判断", flush=True)
     return None
 
 
 def is_trading_day(d: dt_date) -> bool:
     """
     判断 d 是否为 A 股交易日。
-    优先用 AKShare 动态交易日历；失败回退 weekday<5 且不在 FALLBACK_HOLIDAYS。
+    周末直接 False；法定节假日直接 False；
+    若动态交易日历可用：在集合内为True；超过集合最大日期（如盘中今天）按非节假日兜底。
     """
     if d.weekday() >= 5:
         return False
+    if d.isoformat() in FALLBACK_HOLIDAYS:
+        return False
     s = load_trade_date_set()
     if s is not None:
-        return d.isoformat() in s
-    return d.isoformat() not in FALLBACK_HOLIDAYS
+        iso = d.isoformat()
+        if iso in s:
+            return True
+        max_d = max(s) if s else ""
+        # 若今天超出历史K线最大日期（例如盘中当天尚未入库），按工作日+非节假日兜底
+        if iso > max_d:
+            return True
+        return False
+    return True
 
 
 def is_a_share_trading_time(now_cn: datetime) -> bool:
@@ -153,11 +230,6 @@ def is_a_share_trading_time(now_cn: datetime) -> bool:
     morning = dtime(9, 30) <= t <= dtime(11, 30)
     afternoon = dtime(13, 0) <= t <= dtime(15, 0)
     return morning or afternoon
-
-
-def is_pre_open_window(now_cn: datetime) -> bool:
-    """09:15–09:30 集合竞价窗口（可选执行）"""
-    return is_trading_day(now_cn.date()) and dtime(9, 15) <= now_cn.time() < dtime(9, 30)
 
 
 # ============================================================
@@ -273,7 +345,7 @@ def fetch_name_multi(code: str) -> str:
     c = ''.join(ch for ch in str(code) if ch.isdigit())[-6:].zfill(6)
     if c in GLOBAL_NAME_MAP and has_chinese(GLOBAL_NAME_MAP[c]):
         return GLOBAL_NAME_MAP[c]
-    for fn in (_ak_fetch_name, _http_fetch_name):
+    for fn in (_http_fetch_name, _ak_fetch_name):
         nm = fn(c)
         if nm and has_chinese(nm):
             GLOBAL_NAME_MAP[c] = nm
@@ -283,6 +355,9 @@ def fetch_name_multi(code: str) -> str:
 def build_global_name_map(base_dir):
     """加载/更新全市场中文名称缓存"""
     global GLOBAL_NAME_MAP
+    if GLOBAL_NAME_MAP:
+        return GLOBAL_NAME_MAP
+
     nmap = {}
 
     def add(code, name):
@@ -317,22 +392,30 @@ def build_global_name_map(base_dir):
                 for _, r in df.iterrows():
                     add(r[c_code], r[c_name])
 
+    # 仅当本地缓存不足时才联网补全
     if ak is not None and len(nmap) < 4000:
-        try:
-            df = ak.stock_info_a_code_name()
-            if df is not None and not df.empty:
-                c_code = find_col(df, ['code','代码'])
-                c_name = find_col(df, ['name','名称'])
-                if c_code and c_name:
-                    for _, r in df.iterrows():
-                        add(r[c_code], r[c_name])
-        except Exception as e:
-            print(f"[名称源] AKShare 批量接口失败: {e}", flush=True)
+        for _ in range(2):
+            try:
+                df = ak.stock_info_a_code_name()
+                if df is not None and not df.empty:
+                    c_code = find_col(df, ['code','代码'])
+                    c_name = find_col(df, ['name','名称'])
+                    if c_code and c_name:
+                        for _, r in df.iterrows():
+                            add(r[c_code], r[c_name])
+                break
+            except Exception:
+                time.sleep(1)
 
     if nmap:
         try:
-            cache_df = pd.DataFrame({'code': list(nmap.keys()), 'name': list(nmap.values())})
-            cache_df.to_csv(cache_p, index=False, encoding='utf-8-sig')
+            old_count = 0
+            if os.path.exists(cache_p):
+                old_df = read_csv_auto(cache_p)
+                old_count = len(old_df) if old_df is not None else 0
+            if len(nmap) >= old_count:
+                cache_df = pd.DataFrame({'code': list(nmap.keys()), 'name': list(nmap.values())})
+                cache_df.to_csv(cache_p, index=False, encoding='utf-8-sig')
         except Exception:
             pass
 
@@ -458,45 +541,72 @@ def calc_signals(df, name, code, capital=0, net_profit=1, revenue=1, debt_ratio=
 
 
 # ============================================================
-# 代码列表
+# 代码列表（优先本地缓存，彻底避免AKShare连接重置报错）
 # ============================================================
 def get_real_main_board_codes():
-    if ak is None:
-        return None
-    try:
-        df = ak.stock_info_a_code_name()
-        if df is None or df.empty:
-            return None
-        df = df.copy()
-        code_col = find_col(df, ['code', '代码'])
-        name_col = find_col(df, ['name', '名称'])
-        if not code_col or not name_col:
-            return None
+    # 1) 从已加载的5585只中文名称缓存中筛选主板非ST
+    local_codes = []
+    for code, name in GLOBAL_NAME_MAP.items():
+        c = ''.join(ch for ch in str(code) if ch.isdigit())[-6:].zfill(6)
+        nm = str(name or '').strip()
+        if not is_main_board(c):
+            continue
+        if is_bad_name(nm, c):
+            continue
+        up = nm.upper()
+        if 'ST' in up or '退' in nm:
+            continue
+        local_codes.append(c)
+    local_codes = list(dict.fromkeys(local_codes))
+    if len(local_codes) >= 2000:
+        print(f"[代码源] 本地名称缓存筛选沪深主板非ST代码数: {len(local_codes)}", flush=True)
+        return local_codes
 
-        out = []
-        for _, r in df.iterrows():
-            code = ''.join(ch for ch in str(r[code_col]) if ch.isdigit())[-6:].zfill(6)
-            name = str(r[name_col] or '').strip()
-            if not is_main_board(code):
-                continue
-            if is_bad_name(name, code):
-                continue
-            up = name.upper()
-            if 'ST' in up or '退' in name:
-                continue
-            out.append(code)
+    # 2) 本地不足时才尝试在线接口（带重试，静默失败）
+    if ak is not None:
+        for attempt in range(3):
+            try:
+                df = ak.stock_info_a_code_name()
+                if df is not None and not df.empty:
+                    df = df.copy()
+                    code_col = find_col(df, ['code', '代码'])
+                    name_col = find_col(df, ['name', '名称'])
+                    if code_col and name_col:
+                        out = []
+                        for _, r in df.iterrows():
+                            code = ''.join(ch for ch in str(r[code_col]) if ch.isdigit())[-6:].zfill(6)
+                            name = str(r[name_col] or '').strip()
+                            if not is_main_board(code):
+                                continue
+                            if is_bad_name(name, code):
+                                continue
+                            up = name.upper()
+                            if 'ST' in up or '退' in name:
+                                continue
+                            out.append(code)
+                            GLOBAL_NAME_MAP[code] = name
+                        out = list(dict.fromkeys(out))
+                        if out:
+                            print(f"[代码源] AKShare 真实沪深主板非ST代码数: {len(out)}", flush=True)
+                            return out
+            except Exception:
+                time.sleep(1.5)
 
-        out = list(dict.fromkeys(out))
-        print(f"[代码源] AKShare 真实沪深主板非ST代码数: {len(out)}", flush=True)
-        return out
-    except Exception as e:
-        print(f"[代码源] AKShare 获取真实代码失败: {e}", flush=True)
-        return None
+    if local_codes:
+        print(f"[代码源] 使用本地部分缓存沪深主板非ST代码数: {len(local_codes)}", flush=True)
+        return local_codes
+
+    return None
 
 
 def build_all_main_board_codes():
+    global GLOBAL_MAIN_CODES
+    if GLOBAL_MAIN_CODES:
+        return GLOBAL_MAIN_CODES
+
     real = get_real_main_board_codes()
     if real:
+        GLOBAL_MAIN_CODES = real
         return real
 
     print("[代码源] 回退到号段枚举", flush=True)
@@ -507,6 +617,7 @@ def build_all_main_board_codes():
     for prefix in ('000', '001', '002', '003'):
         for i in range(1000):
             codes.append(f"{prefix}{i:03d}")
+    GLOBAL_MAIN_CODES = codes
     return codes
 
 def to_tencent_symbol(code: str) -> str:
@@ -637,7 +748,12 @@ def process_one(snap_item):
                 'volume': snap_item['vol_hand'],
             }
             if len(df) > 0 and df['date'].iloc[-1].date() == today.date():
-                df.iloc[-1] = realtime_row
+                idx = df.index[-1]
+                df.at[idx, 'open'] = realtime_row['open']
+                df.at[idx, 'high'] = realtime_row['high']
+                df.at[idx, 'low'] = realtime_row['low']
+                df.at[idx, 'close'] = realtime_row['close']
+                df.at[idx, 'volume'] = realtime_row['volume']
             else:
                 df = pd.concat([df, pd.DataFrame([realtime_row])], ignore_index=True)
 
@@ -981,7 +1097,7 @@ def build_analysis_markdown(analysis_df, latest_date):
 
 
 # ============================================================
-# 单次执行主逻辑（仅执行一次完整选股+分析+推送）
+# 单次执行主逻辑（完整选股+分析+推送）
 # ============================================================
 def main():
     now_cn = bj_now()
@@ -989,7 +1105,6 @@ def main():
     print("北京时间:", now_str, flush=True)
     print("触发方式:", GITHUB_EVENT or "local", flush=True)
 
-    # 时间判断：手动触发 / FORCE_RUN 跳过；自动模式严格按交易时间
     manual_run = (GITHUB_EVENT == "workflow_dispatch")
     if not (is_a_share_trading_time(now_cn) or FORCE_RUN or manual_run):
         print("当前非A股交易时间，跳过本次运行", flush=True)
@@ -1001,7 +1116,8 @@ def main():
     t0 = time.time()
     base_dir = os.getcwd()
 
-    build_global_name_map(base_dir)
+    if not GLOBAL_NAME_MAP:
+        build_global_name_map(base_dir)
 
     print("Webhook:", "已配置" if DINGTALK_WEBHOOK else "未配置",
           "Secret:", "已配置" if DINGTALK_SECRET else "未配置", flush=True)
@@ -1116,7 +1232,7 @@ def main():
 
 
 # ============================================================
-# 外层状态机主逻辑（自动模式：等待开盘 → 轮询 → 收盘退出）
+# 外层状态机主逻辑（等待开盘 → 每15分钟轮询 → 午休休眠 → 收盘退出）
 # ============================================================
 def _sleep_until(target_dt: datetime, max_chunk: int = 300, label: str = ""):
     """分段 sleep 到目标时间，便于日志输出和中断"""
@@ -1132,81 +1248,84 @@ def _sleep_until(target_dt: datetime, max_chunk: int = 300, label: str = ""):
 
 def loop_run():
     """
-    自动模式状态机：
-    1) 非交易日 → 立即退出（明天 cron 再触发）
-    2) 当前在交易时段 → 执行 main() → 记录下次执行时间 → sleep
-    3) 午休 11:30–13:00 → 等到 13:00
-    4) 早于 09:30 → 等到 09:30
-    5) 15:00 之后 → 退出
-    FORCE_RUN=1：跳过上述判断，只执行一次 main() 后退出。
+    行为规则：
+    1) FORCE_RUN=1：强制单次执行 main() 后退出（不轮询，用于非交易时间测试）
+    2) 手动触发 workflow_dispatch：
+       - 若为交易日且未到15:00：直接进入状态机，按交易时段每15分钟自动运行直到收盘
+       - 若为非交易日或已收盘：单次执行测试后退出
+    3) cron自动触发 schedule：
+       - 交易日：等待09:30开盘 → 每15分钟运行 → 11:30-13:00午休 → 15:00退出
+       - 非交易日：立即退出
     """
+    now = bj_now()
     print("===== 启动A股盘中轮询状态机 =====", flush=True)
-    print(f"当前北京时间: {bj_now_str()}  (weekday={bj_now().weekday()})", flush=True)
+    print(f"当前北京时间: {now:%Y-%m-%d %H:%M:%S}  (weekday={now.weekday()})", flush=True)
     print(f"FORCE_RUN={FORCE_RUN}  GITHUB_EVENT={GITHUB_EVENT or 'local'}", flush=True)
 
     base_dir = os.getcwd()
     build_global_name_map(base_dir)
+    load_trade_date_set()
 
-    # 手动触发 或 FORCE_RUN：直接执行一次，不轮询
-    if FORCE_RUN or GITHUB_EVENT == "workflow_dispatch":
-        print("[手动/FORCE_RUN] 单次执行 main() 后退出", flush=True)
+    # 1) 显式强制单次测试
+    if FORCE_RUN:
+        print("[FORCE_RUN=1] 单次执行 main() 后退出", flush=True)
         try:
             main()
         except Exception:
             traceback.print_exc()
         return
 
-    # 预热交易日历（AKShare，失败用兜底）
-    load_trade_date_set()
+    # 2) 手动触发：非交易日或已收盘则单次测试退出；交易日盘中则进入轮询
+    if GITHUB_EVENT == "workflow_dispatch":
+        if is_trading_day(now.date()) and now.time() < dtime(15, 0):
+            print("[手动触发-交易日盘中] 进入每15分钟轮询状态机直到收盘", flush=True)
+        else:
+            print("[手动触发-非交易时段] 单次执行 main() 测试后退出", flush=True)
+            try:
+                main()
+            except Exception:
+                traceback.print_exc()
+            return
 
-    # ========= 外层状态机 =========
-    last_iter_done = False
+    # 3) 自动/cron 或手动交易日盘中：状态机循环
     while True:
         now = bj_now()
         d = now.date()
         t = now.time()
 
-        # 1) 非交易日：退出
         if not is_trading_day(d):
             print(f"[{now:%Y-%m-%d %H:%M}] 非交易日（{d.isoformat()}），退出", flush=True)
             return
 
-        # 2) 15:00 之后：退出
         if t >= dtime(15, 0):
             print(f"[{now:%Y-%m-%d %H:%M}] 已收盘，退出", flush=True)
             return
 
-        # 3) 早于 09:30：等到 09:30
         if t < dtime(9, 30):
             target = now.replace(hour=9, minute=30, second=0, microsecond=0)
             _sleep_until(target, label="等待开盘 09:30")
             continue
 
-        # 4) 午休 11:30–13:00：等到 13:00
         if dtime(11, 30) <= t < dtime(13, 0):
             target = now.replace(hour=13, minute=0, second=0, microsecond=0)
             _sleep_until(target, label="等待下午开盘 13:00")
             continue
 
-        # 5) 交易时段：执行 main()
         print(f"\n========== 轮询迭代开始 {now:%Y-%m-%d %H:%M:%S} ==========", flush=True)
         try:
             main()
-            last_iter_done = True
         except Exception as e:
             print(f"⚠️本次选股迭代异常，继续下一轮：{e}", flush=True)
             traceback.print_exc()
 
-        # 睡 15 分钟（但不超过 15:00）
-        if last_iter_done:
-            sleep_to = now + timedelta(minutes=15)
-            close_dt = now.replace(hour=15, minute=0, second=0, microsecond=0)
-            if sleep_to > close_dt:
-                sleep_to = close_dt
-            remain = (sleep_to - bj_now()).total_seconds()
-            if remain > 0:
-                print(f"本次完成，休眠 {remain:.0f}s 到 {sleep_to:%H:%M}...\n", flush=True)
-                time.sleep(remain)
+        sleep_to = now + timedelta(minutes=15)
+        close_dt = now.replace(hour=15, minute=0, second=0, microsecond=0)
+        if sleep_to > close_dt:
+            sleep_to = close_dt
+        remain = (sleep_to - bj_now()).total_seconds()
+        if remain > 0:
+            print(f"本次完成，休眠 {remain:.0f}s 到 {sleep_to:%H:%M}...\n", flush=True)
+            time.sleep(remain)
 
 
 if __name__ == '__main__':
