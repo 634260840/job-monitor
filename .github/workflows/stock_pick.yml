@@ -2,13 +2,13 @@ name: 每日主板选股推送钉钉
 
 on:
   schedule:
-    - cron: '0 1 * * 1-5'   # UTC 01:00 = 北京 09:00，脚本内部等待到 09:30 开盘
+    - cron: '0 1 * * 1-5'   # UTC 01:00 = 北京 09:00，脚本内部等 09:30 开盘
   workflow_dispatch:
     inputs:
       force_run:
-        description: '非交易时间也强制运行测试(1=开启)'
+        description: '强制单次执行测试(1=开启，仅跑一次不轮询)'
         required: false
-        default: '1'
+        default: '0'
 
 permissions:
   contents: write
@@ -51,8 +51,8 @@ jobs:
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
           DINGTALK_KEYWORD: 选股
           SEND_IF_EMPTY: "1"
-          # 手动触发一律强制单次执行；定时触发按状态机运行
-          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          # 手动触发时由输入参数决定；cron 触发恒为 0
+          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_run || '0' }}
         run: python stock_pick.py
 
       - name: 上传结果文件
