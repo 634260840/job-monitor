@@ -2,25 +2,34 @@ name: 每日主板选股推送钉钉
 
 on:
   schedule:
-    - cron: '0 1 * * 1-5'   # UTC 01:00 = 北京 09:00，脚本内部等 09:30 开盘
+    # UTC 01:25 = 北京 09:25，脚本内部等到 09:30 开盘
+    # 避开 GitHub 整点调度高峰，减少延迟
+    - cron: '25 1 * * 1-5'
   workflow_dispatch:
     inputs:
       force_run:
-        description: '强制单次执行测试(1=开启，仅跑一次不轮询)'
+        description: '强制单次执行测试(1=仅跑一次不轮询，0=正常全天轮询)'
         required: false
-        default: '0'
+        default: '1'
 
 permissions:
   contents: write
 
+# 不要 cancel-in-progress: true
+# 否则手动测试会取消当天的定时任务
 concurrency:
   group: stock-pick-daily
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 390
+    # 09:25 到 15:05 约 340 分钟，360 分钟足够且留余量
+    timeout-minutes: 360
+
     steps:
       - name: 打印触发信息
         run: |
@@ -44,14 +53,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: 运行选股脚本（内部状态机：等待开盘→每15分钟轮询→收盘退出）
+      - name: 运行选股脚本
         env:
           TZ: Asia/Shanghai
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
           DINGTALK_KEYWORD: 选股
           SEND_IF_EMPTY: "1"
-          # 手动触发时由输入参数决定；cron 触发恒为 0
+          # 定时触发恒为 0（全天轮询）
+          # 手动触发按输入值，默认 1 只跑一次，避免误触长跑
           FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_run || '0' }}
         run: python stock_pick.py
 
